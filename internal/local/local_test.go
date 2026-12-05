@@ -1,0 +1,166 @@
+package local
+
+import (
+	"bytes"
+	"encoding/json"
+	"os/exec"
+	"reflect"
+	"strings"
+	"testing"
+
+	"ent/internal/engine"
+	"ent/internal/graph"
+	"ent/internal/protocol"
+	"ent/internal/python"
+)
+
+func TestCommandShape(t *testing.T) {
+	stub := "print('hi')"
+	cmd := command(stub)
+	want := []string{"python3", "-c", stub}
+	if !reflect.DeepEqual(cmd.Args, want) {
+		t.Fatalf("Args = %q, want %q", cmd.Args, want)
+	}
+}
+
+func TestStartMissingExecutable(t *testing.T) {
+	_, err := start(func() *exec.Cmd {
+		return exec.Command("ent-missing-python3-for-test", "-c", "")
+	})
+	if err == nil || !strings.Contains(err.Error(), "starting python3") {
+		t.Fatalf("err = %v, want an interpreter startup error", err)
+	}
+}
+
+func TestReceiveEOFAndCloseIncludeStderr(t *testing.T) {
+	r, err := start(func() *exec.Cmd {
+		return exec.Command("/bin/sh", "-c", "printf boom >&2; exit 2")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = r.Receive()
+	if err == nil || !strings.Contains(err.Error(), "local server closed the connection") {
+		t.Fatalf("err = %v, want an unexpected EOF", err)
+	}
+
+	err = r.Close()
+	if err == nil || !strings.Contains(err.Error(), "exit status 2") {
+		t.Fatalf("Close err = %v, want the nonzero process exit", err)
+	}
+	if !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("Close err = %v, want captured stderr", err)
+	}
+}
+
+func TestReceivePartialLine(t *testing.T) {
+	r, err := start(func() *exec.Cmd {
+		return exec.Command("/bin/sh", "-c", "printf partial")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = r.Receive()
+	if err == nil || !strings.Contains(err.Error(), "unexpected end of local output") {
+		t.Fatalf("err = %v, want a truncated-line error", err)
+	}
+	if !strings.Contains(err.Error(), "partial") {
+		t.Fatalf("err = %v, want the partial line", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestCloseReportsNonzeroExit(t *testing.T) {
+	r, err := start(func() *exec.Cmd {
+		return exec.Command("/bin/sh", "-c", "exit 3")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = r.Close()
+	if err == nil || !strings.Contains(err.Error(), "python3 exited") || !strings.Contains(err.Error(), "exit status 3") {
+		t.Fatalf("Close err = %v, want a wait error", err)
+	}
+}
+
+func TestStartRoundTripAndInheritedEnvironment(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not available")
+	}
+	t.Setenv("ENT_LOCAL_EXECUTOR_TEST", "inherited")
+
+	r, err := Start(python.Stub())
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = r.Close()
+		}
+	}()
+
+	if err := r.Send(protocol.BootstrapRequest(python.Bootstrap())); err != nil {
+		t.Fatal(err)
+	}
+	line, err := r.Receive()
+	if err != nil {
+		t.Fatalf("bootstrap receive: %v", err)
+	}
+	var ack protocol.Response
+	if err := json.Unmarshal(bytes.TrimSpace(line), &ack); err != nil {
+		t.Fatalf("bootstrap decode: %v", err)
+	}
+	if ack.RequestID != protocol.BootstrapRequestID || ack.Error != nil || ack.Result != nil {
+		t.Fatalf("bootstrap response = %+v", ack)
+	}
+
+	g := graph.New()
+	node := g.Add(graph.StringCommand(`printf '%s' "$ENT_LOCAL_EXECUTOR_TEST"`))
+	if err := r.Send(protocol.ExecRequest(1, node)); err != nil {
+		t.Fatal(err)
+	}
+	line, err = r.Receive()
+	if err != nil {
+		t.Fatalf("node receive: %v", err)
+	}
+	var resp protocol.Response
+	if err := json.Unmarshal(bytes.TrimSpace(line), &resp); err != nil {
+		t.Fatalf("node decode: %v", err)
+	}
+	if resp.Error != nil {
+		t.Fatalf("node error = %+v", resp.Error)
+	}
+	if resp.Result == nil || resp.Result.Status != 0 || resp.Result.Stdout != "inherited" {
+		t.Fatalf("node result = %+v", resp.Result)
+	}
+
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closed = true
+}
+
+func TestEngineRunOverLocalSession(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not available")
+	}
+
+	g := graph.New()
+	g.Add(graph.StringCommand("printf local"))
+	var out bytes.Buffer
+	err := engine.Run(func() (engine.Session, error) {
+		return Start(python.Stub())
+	}, g, &out)
+	if err != nil {
+		t.Fatalf("engine.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), `"stdout":"local"`) {
+		t.Fatalf("stdout = %q, want the forwarded node response", out.String())
+	}
+}
