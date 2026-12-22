@@ -26,6 +26,11 @@ import (
 // cleanup logic and engine callers share one value.
 var ErrNodeFailed = core.ErrNodeFailed
 
+// ErrDeferredBoundaryValue signals that a lazy value (*vm.LazySeq or *vm.Delay)
+// would cross a node execution boundary. It is the exact sentinel defined in
+// internal/core, so errors.Is is compatible across both packages.
+var ErrDeferredBoundaryValue = core.ErrDeferredBoundaryValue
+
 // Session is the subset of an executor session used by the engine. It is an
 // interface so the protocol logic can be exercised without a live transport.
 type Session interface {
@@ -428,15 +433,20 @@ func (c *execContext) LookupTarget(node *graph.Node) (core.Target, bool) {
 
 // SetNodeData records node's latest runtime data snapshot on this run's
 // context. A nil map becomes an empty override so it never falls back to the
-// node's load-time Data.
-func (c *execContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) {
+// node's load-time Data. The data is validated before nodeState changes, so a
+// rejected update leaves the previous snapshot intact.
+func (c *execContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) error {
 	if node == nil {
-		return
+		return nil
 	}
 	if data == nil {
 		data = vm.EmptyPersistentMap
 	}
+	if err := core.ValidateBoundaryValue(data, "node.data"); err != nil {
+		return err
+	}
 	c.nodeState[node] = data
+	return nil
 }
 
 // LookupNodeData returns node's runtime data snapshot, if one is recorded,

@@ -248,7 +248,7 @@ type ExecContext interface {
 	RunSubGraph(g *graph.Graph) error
 	RegisterTarget(node *graph.Node, target Target)
 	LookupTarget(node *graph.Node) (Target, bool)
-	SetNodeData(node *graph.Node, data *vm.PersistentMap)
+	SetNodeData(node *graph.Node, data *vm.PersistentMap) error
 	LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool)
 	RunOnTarget(targetNode *graph.Node, target Target, subGraph *graph.Graph) error
 	RunParallel(node *graph.Node, branches []*graph.Graph) ([]BranchOutcome, error)
@@ -284,11 +284,27 @@ func RunNode(ctx ExecContext, node *graph.Node) (err error) {
 		return err
 	}
 
+	// Defensive boundary validation: a node reached through RunNode may have
+	// been created through a Go API (graph.New().Add/AppendWithData) that never
+	// passed through the commit primitives, and LookupNodeData may come from a
+	// custom ExecContext. Validate before exposing anything to the VM.
+	runtimeData, hasRuntimeData := ctx.LookupNodeData(node)
+	effectiveData := node.Data
+	if hasRuntimeData {
+		effectiveData = runtimeData
+	}
+	if err := validateNodeArgsBoundary(node.Args); err != nil {
+		return err
+	}
+	if err := validateNodeDataBoundary(effectiveData); err != nil {
+		return err
+	}
+
 	// Hand the node's latest runtime snapshot to `run` (falling back to its
 	// load-time prepare data), preserving the canonical node pointer.
 	var in vm.Value
-	if data, ok := ctx.LookupNodeData(node); ok {
-		in = graph.WrapNodeWithData(node, data)
+	if hasRuntimeData {
+		in = graph.WrapNodeWithData(node, runtimeData)
 	} else {
 		in = graph.WrapNode(node)
 	}
@@ -320,7 +336,9 @@ func recordNodeReturn(ctx ExecContext, node *graph.Node, ret vm.Value) error {
 			return fmt.Errorf("core: node %d run returned a different node (node %d)", node.ID, retNode.ID)
 		}
 		data, _ := graph.UnwrapNodeData(ret)
-		ctx.SetNodeData(node, data)
+		if err := ctx.SetNodeData(node, data); err != nil {
+			return err
+		}
 		return nil
 	}
 	return fmt.Errorf("core: node %d run returned %s, want ent.node or nil", node.ID, argType(ret))
@@ -412,6 +430,9 @@ func addNode(vs []vm.Value) (vm.Value, error) {
 	if state == nil || state.graph == nil {
 		return vm.NIL, fmt.Errorf("add-node*: no load is active")
 	}
+	if err := validateNodeArgsBoundary(vs[1:]); err != nil {
+		return vm.NIL, err
+	}
 	return graph.WrapNode(state.graph.Add(op, vs[1:]...)), nil
 }
 
@@ -486,8 +507,15 @@ func commitNode(vs []vm.Value) (vm.Value, error) {
 	}
 	// A `prepare` clause may return an ent.node carrying an explicit data
 	// override (via Assoc/Dissoc), so read both the canonical node and the
-	// effective data and commit them together.
+	// effective data and commit them together. Validate both before mutating
+	// the graph so a rejected node is never partially appended.
 	data, _ := graph.UnwrapNodeData(vs[1])
+	if err := validateNodeArgsBoundary(node.Args); err != nil {
+		return vm.NIL, err
+	}
+	if err := validateNodeDataBoundary(data); err != nil {
+		return vm.NIL, err
+	}
 	registered, err := state.graph.AppendWithData(node, data)
 	if err != nil {
 		return vm.NIL, err
@@ -799,6 +827,12 @@ func parallelNode(vs []vm.Value) (vm.Value, error) {
 	}
 	draft := graph.NewNode(op, vm.NewArrayVector(args))
 	data := vm.EmptyPersistentMap.Assoc(vm.Keyword("nodes"), named).(*vm.PersistentMap)
+	if err := validateNodeArgsBoundary(draft.Args); err != nil {
+		return vm.NIL, err
+	}
+	if err := validateNodeDataBoundary(data); err != nil {
+		return vm.NIL, err
+	}
 	registered, err := state.graph.AppendWithData(draft, data)
 	if err != nil {
 		return vm.NIL, err
@@ -1259,11 +1293,20 @@ func rpc(vs []vm.Value) (vm.Value, error) {
 // cannot exhaust the stack.
 const maxErrorDepth = 1000
 
-// findRPCError traverses mixed let-go (lgerrors.Error.GetCause) and Go
-// (errors.Unwrap / Unwrap []error) error chains looking for an *rpcError
-// marker. Multi-error chains (errors.Join) are searched in order. Traversal is
-// depth-bounded rather than tracked in a set, so it never needs to compare
-// opaque error values (which may not be comparable).
+// RecoverMarkedError traverses a mixed let-go (lgerrors.Error.GetCause) and Go
+// (errors.Unwrap / Unwrap []error) error chain and returns the first recoverable
+// Go error: an *rpcError marker's inner error, or an error matching
+// ErrDeferredBoundaryValue. internal/load uses it so errors.Is survives a
+// compile boundary, where let-go otherwise hides the cause behind wrappers that
+// do not implement Unwrap.
+func RecoverMarkedError(err error) (error, bool) {
+	return findRPCError(err)
+}
+
+// findRPCError is the RunNode-side name for RecoverMarkedError. Multi-error
+// chains (errors.Join) are searched in order. Traversal is depth-bounded rather
+// than tracked in a set, so it never needs to compare opaque error values
+// (which may not be comparable).
 func findRPCError(err error) (error, bool) {
 	return findRPCErrorDepth(err, 0)
 }
@@ -1274,6 +1317,9 @@ func findRPCErrorDepth(err error, depth int) (error, bool) {
 	}
 	if re, ok := err.(*rpcError); ok {
 		return re.err, true
+	}
+	if errors.Is(err, ErrDeferredBoundaryValue) {
+		return err, true
 	}
 	if le, ok := err.(lgerrors.Error); ok && le.GetCause() != nil {
 		return findRPCErrorDepth(le.GetCause(), depth+1)
@@ -1361,9 +1407,8 @@ func (c markingContext) LookupTarget(node *graph.Node) (Target, bool) {
 	return c.inner.LookupTarget(node)
 }
 
-// SetNodeData and LookupNodeData return no error, so they forward unmarked.
-func (c markingContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) {
-	c.inner.SetNodeData(node, data)
+func (c markingContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) error {
+	return markRPCError(c.inner.SetNodeData(node, data))
 }
 
 func (c markingContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool) {

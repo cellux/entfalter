@@ -206,6 +206,15 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 		ctx.SetSource(filename)
 		return rt.WithFile(filename, func() error {
 			_, _, cerr := ctx.CompileMultiple(strings.NewReader(src))
+			if cerr == nil {
+				return nil
+			}
+			// let-go wraps Go errors in ExecutionError values that do not
+			// implement Unwrap. Recover the marked Go error so callers can keep
+			// using errors.Is (for example core.ErrDeferredBoundaryValue).
+			if recovered, ok := core.RecoverMarkedError(cerr); ok {
+				return recovered
+			}
 			return cerr
 		})
 	}

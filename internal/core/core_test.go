@@ -57,10 +57,11 @@ type fakeContext struct {
 	targets   map[*graph.Node]Target
 	nodeState map[*graph.Node]*vm.PersistentMap
 
-	ensureErr error
-	reportErr error
-	runSubErr error
-	runOnErr  error
+	ensureErr  error
+	reportErr  error
+	runSubErr  error
+	runOnErr   error
+	setNodeErr error
 
 	// subErrFor, when set, overrides runSubErr per sub-graph.
 	subErrFor func(g *graph.Graph) error
@@ -116,11 +117,15 @@ func (c *fakeContext) LookupTarget(node *graph.Node) (Target, bool) {
 	return target, ok
 }
 
-func (c *fakeContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) {
+func (c *fakeContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) error {
+	if c.setNodeErr != nil {
+		return c.setNodeErr
+	}
 	if c.nodeState == nil {
 		c.nodeState = make(map[*graph.Node]*vm.PersistentMap)
 	}
 	c.nodeState[node] = data
+	return nil
 }
 
 func (c *fakeContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool) {
@@ -914,6 +919,7 @@ func TestMarkingContextMarksEveryMethod(t *testing.T) {
 		reportErr:   sentinel,
 		runSubErr:   sentinel,
 		runOnErr:    sentinel,
+		setNodeErr:  sentinel,
 		parallelErr: sentinel,
 	}
 	ctx, ok := UnwrapContext(wrapContext(inner))
@@ -941,10 +947,22 @@ func TestMarkingContextMarksEveryMethod(t *testing.T) {
 		t.Errorf("RunParallel err = %v", err)
 	}
 
-	// SetNodeData/LookupNodeData return no error; the wrapper must forward both
-	// to the inner context.
+	// SetNodeData must mark a non-nil error so a Go-registered VM function can
+	// recover it through the VM wrappers, and LookupNodeData must forward to the
+	// inner context.
+	setErr := ctx.SetNodeData(node, vm.EmptyPersistentMap)
+	if !errors.Is(setErr, sentinel) {
+		t.Errorf("SetNodeData err = %v, want the sentinel", setErr)
+	}
+	if _, ok := setErr.(*rpcError); !ok {
+		t.Errorf("SetNodeData err = %T, want *rpcError", setErr)
+	}
+
 	stored := vm.NewPersistentMap([]vm.Value{vm.Keyword("result"), vm.String("ok")})
-	ctx.SetNodeData(node, stored)
+	inner.setNodeErr = nil
+	if err := ctx.SetNodeData(node, stored); err != nil {
+		t.Errorf("SetNodeData err = %v, want nil", err)
+	}
 	gotData, ok := ctx.LookupNodeData(node)
 	if !ok || gotData != stored {
 		t.Errorf("LookupNodeData = (%v, %v), want the stored map", gotData, ok)
@@ -1089,6 +1107,12 @@ func compileLoad(nsName, src string) (*graph.Graph, error) {
 		c := compiler.NewCompiler(vm.NewConsts(), ns)
 		c.SetSource(nsName)
 		_, _, cerr := c.CompileMultiple(strings.NewReader(src))
+		if cerr == nil {
+			return nil
+		}
+		if recovered, ok := RecoverMarkedError(cerr); ok {
+			return recovered
+		}
 		return cerr
 	})
 	return g, err
@@ -1247,20 +1271,19 @@ func TestRunNodeLazyCallbacksSeeDynamicBindings(t *testing.T) {
 	g := mustCompileLoad(t, "coretest.lazy-bindings", `
 (def ^:dynamic *slot* 42)
 (defn read-value [_] *slot*)
-(defnode read-slot [from-load]
+(defnode read-slot []
   (run [ctx node]
     (let [pending (map read-value [0])]
       (binding [*slot* 7]
         (assoc node :result
-          [(first from-load)
-           (first pending)
+          [(first pending)
            (first (map read-value [0]))
            (first (map #'read-value [0]))
            (first (map (fn [x y] *slot*) [0] [0]))
            (first (filter #(= % *slot*) [7]))
            (force (delay *slot*))
            (first (sequence (map read-value) [0]))])))))
-(read-slot (map read-value [0]))`)
+(read-slot)`)
 	ctx := &fakeContext{}
 	n := g.Nodes()[0]
 	if err := RunNode(ctx, n); err != nil {
@@ -1268,7 +1291,7 @@ func TestRunNodeLazyCallbacksSeeDynamicBindings(t *testing.T) {
 	}
 	data, _ := ctx.LookupNodeData(n)
 	got, err := seqValues(data.ValueAt(vm.Keyword("result")))
-	if err != nil || len(got) != 8 {
+	if err != nil || len(got) != 7 {
 		t.Fatalf("unexpected callback results %v: %v", got, err)
 	}
 	for _, v := range got {
@@ -1328,9 +1351,6 @@ func TestRunNodeIsolatesDynamicBindings(t *testing.T) {
 	})
 	t.Run("lazy map", func(t *testing.T) {
 		checkConcurrentBindings(t, `(first (map read-slot [v]))`, "1", "2")
-	})
-	t.Run("lazy argument", func(t *testing.T) {
-		checkConcurrentBindings(t, `(first v)`, "(map read-slot [1])", "(map read-slot [2])")
 	})
 }
 

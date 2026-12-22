@@ -2,6 +2,7 @@ package load
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -145,9 +146,7 @@ func TestOtherOrderedSequentialCollections(t *testing.T) {
 	g := mustLoad(t, `
 (exec '("echo" "hi"))
 (exec (list "echo" "hi"))
-(exec (concat ["echo"] ["hi"]))
 (exec (cons "echo" ["hi"]))
-(exec (map str ["echo" 1]))
 (exec (rest ["skip" "echo" "hi"]))
 `)
 	checkNodes(t, g, []nodeSpec{
@@ -155,9 +154,25 @@ func TestOtherOrderedSequentialCollections(t *testing.T) {
 		{shell: false, argv: []string{"echo", "hi"}},
 		{shell: false, argv: []string{"echo", "hi"}},
 		{shell: false, argv: []string{"echo", "hi"}},
-		{shell: false, argv: []string{"echo", "1"}},
-		{shell: false, argv: []string{"echo", "hi"}},
 	})
+}
+
+// TestLazyCommandArgumentsRejected proves a lazy sequence produced at load time
+// cannot cross into a node. The value must be realized before it is passed as an
+// argument (for example with vec or doall).
+func TestLazyCommandArgumentsRejected(t *testing.T) {
+	for _, src := range []string{
+		`(exec (map str ["echo" 1]))`,
+		`(exec (concat ["echo"] ["hi"]))`,
+	} {
+		g, err := Source("test.ent", src)
+		if err == nil || !errors.Is(err, core.ErrDeferredBoundaryValue) {
+			t.Fatalf("Source(%q) = %v, want ErrDeferredBoundaryValue", src, err)
+		}
+		if g != nil {
+			t.Fatalf("Source(%q) returned a graph on failure", src)
+		}
+	}
 }
 
 // TestExecNormalizesToVector verifies every accepted sequential form is stored
@@ -167,9 +182,7 @@ func TestExecNormalizesToVector(t *testing.T) {
 	g := mustLoad(t, `
 (exec '("a" "b"))
 (exec (list "a" "b"))
-(exec (concat ["a"] ["b"]))
 (exec (cons "a" ["b"]))
-(exec (map str ["a" "b"]))
 (exec (rest ["x" "a" "b"]))
 `)
 	for _, n := range g.Nodes() {
