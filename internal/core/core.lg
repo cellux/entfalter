@@ -1,0 +1,43 @@
+;; Ent's internal node surface, compiled once into the `ent.core` namespace at
+;; startup. The Go primitives `add-node*`, `node-op*`, `node-args*`, and `rpc*`
+;; are supplied by internal/core before this file is compiled; `exec` is public
+;; and referred into every user script namespace (ent.scripts.<NAME>). The
+;; `run-node` multimethod dispatches node execution on the node's operator var.
+
+(defn- ent-type-name [x]
+  (if (nil? x) "nil" (str (type x))))
+
+(defn- ent-validate-argv [argv]
+  (loop [i 0]
+    (when (< i (count argv))
+      (let [elem (nth argv i)]
+        (when-not (string? elem)
+          (throw (ex-info (str "exec: command sequence element " i " is "
+                               (ent-type-name elem) ", want string")
+                          {})))
+        (recur (inc i))))))
+
+(defn exec [cmd]
+  (if (string? cmd)
+    (add-node* #'exec cmd)
+    (if (sequential? cmd)
+      (let [argv (vec cmd)]
+        (when (zero? (count argv))
+          (throw (ex-info "exec: command sequence is empty" {})))
+        (ent-validate-argv argv)
+        (add-node* #'exec argv))
+      (throw (ex-info (str "exec: argument is " (ent-type-name cmd)
+                           ", want a string or a sequential collection of strings")
+                      {})))))
+
+;; run-node dispatches on the node's operator var. The attr-map form (rather
+;; than ^:private run-node) is deliberate: let-go v1.13.0's defmulti macro calls
+;; (str name) before unwrapping with-meta, which would otherwise corrupt
+;; MultiFn.name.
+(defmulti run-node {:private true} (fn [ctx node] (node-op* node)))
+
+(defmethod run-node #'exec [ctx node]
+  (let [args (node-args* node)]
+    (when-not (= 1 (count args))
+      (throw (ex-info (str "exec: expected 1 argument, got " (count args)) {})))
+    (rpc* ctx node "exec" (first args))))

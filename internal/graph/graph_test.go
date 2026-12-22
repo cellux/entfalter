@@ -3,12 +3,19 @@ package graph
 import (
 	"reflect"
 	"testing"
+
+	"github.com/nooga/let-go/pkg/vm"
 )
 
-func TestAddAssignsSequentialIDs(t *testing.T) {
+// execVar builds a test operator var. It has no namespace pointer, which is
+// allowed for Go-side fixtures.
+func execVar() *vm.Var { return vm.NewVar(nil, "ent.core", "exec") }
+
+func TestAddAssignsSequentialIDsAndPayload(t *testing.T) {
 	g := New()
-	a := g.Add(StringCommand("date"))
-	b := g.Add(ListCommand([]string{"date", "+%Y"}))
+	op := execVar()
+	a := g.Add(op, vm.String("date"))
+	b := g.Add(op, vm.NewArrayVector([]vm.Value{vm.String("date"), vm.String("+%Y")}))
 
 	if a.ID != 1 {
 		t.Fatalf("first node ID = %d, want 1", a.ID)
@@ -19,30 +26,33 @@ func TestAddAssignsSequentialIDs(t *testing.T) {
 	if g.Len() != 2 {
 		t.Fatalf("Len() = %d, want 2", g.Len())
 	}
-	if !a.Command.Shell {
-		t.Errorf("string command Shell = false, want true")
+	if a.Op != op || b.Op != op {
+		t.Errorf("ops = %v, %v; want the same operator var %v", a.Op, b.Op, op)
 	}
-	if b.Command.Shell {
-		t.Errorf("list command Shell = true, want false")
+	if s, ok := a.Args[0].(vm.String); !ok || string(s) != "date" {
+		t.Errorf("a.Args[0] = %#v, want vm.String(date)", a.Args[0])
 	}
-	if got := b.Command.Argv; !reflect.DeepEqual(got, []string{"date", "+%Y"}) {
-		t.Errorf("Argv = %v, want [date +%%Y]", got)
+	if vec, ok := b.Args[0].(vm.ArrayVector); !ok {
+		t.Fatalf("b.Args[0] = %T, want vm.ArrayVector", b.Args[0])
+	} else if got := []string{string(vec[0].(vm.String)), string(vec[1].(vm.String))}; !reflect.DeepEqual(got, []string{"date", "+%Y"}) {
+		t.Errorf("b argv = %v, want [date +%%Y]", got)
 	}
 }
 
-func TestListCommandCopiesSlice(t *testing.T) {
-	argv := []string{"a", "b"}
-	cmd := ListCommand(argv)
-	argv[0] = "mutated"
-	if cmd.Argv[0] != "a" {
-		t.Errorf("ListCommand retained a reference to the caller's slice")
+func TestAddCopiesArgs(t *testing.T) {
+	g := New()
+	args := []vm.Value{vm.String("a"), vm.String("b")}
+	node := g.Add(execVar(), args...)
+	args[0] = vm.String("mutated")
+	if s, _ := node.Args[0].(vm.String); string(s) != "a" {
+		t.Errorf("Add retained a reference to the caller's args slice: %q", s)
 	}
 }
 
 func TestAssignNames(t *testing.T) {
 	g := New()
-	a := g.Add(StringCommand("a"))
-	b := g.Add(StringCommand("b"))
+	a := g.Add(execVar(), vm.String("a"))
+	b := g.Add(execVar(), vm.String("b"))
 
 	if err := g.AssignNames(map[string]*Node{"x": a, "y": b}); err != nil {
 		t.Fatal(err)
@@ -54,8 +64,8 @@ func TestAssignNames(t *testing.T) {
 
 func TestAssignNamesRejectsMultipleNames(t *testing.T) {
 	g := New()
-	a := g.Add(StringCommand("a"))
-	g.Add(StringCommand("b"))
+	a := g.Add(execVar(), vm.String("a"))
+	g.Add(execVar(), vm.String("b"))
 
 	err := g.AssignNames(map[string]*Node{"zeta": a, "alpha": a})
 	if err == nil {
@@ -64,5 +74,75 @@ func TestAssignNamesRejectsMultipleNames(t *testing.T) {
 	want := "node 1 is bound to multiple names: alpha, zeta"
 	if err.Error() != want {
 		t.Fatalf("error = %q, want %q", err, want)
+	}
+}
+
+func TestWrapNodeNilIsNIL(t *testing.T) {
+	if got := WrapNode(nil); got != vm.NIL {
+		t.Fatalf("WrapNode(nil) = %#v, want vm.NIL", got)
+	}
+}
+
+func TestWrapUnwrapNodeIdentity(t *testing.T) {
+	n := New().Add(execVar(), vm.String("date"))
+
+	v := WrapNode(n)
+	got, ok := UnwrapNode(v)
+	if !ok {
+		t.Fatal("UnwrapNode rejected a wrapped node")
+	}
+	if got != n {
+		t.Fatalf("UnwrapNode = %p, want %p", got, n)
+	}
+}
+
+func TestWrapNodeValueSemantics(t *testing.T) {
+	n := New().Add(execVar(), vm.String("date"))
+
+	v := WrapNode(n)
+	if got, want := v.String(), "<ent.node 1>"; got != want {
+		t.Errorf("String() = %q, want %q", got, want)
+	}
+	if got, want := v.Type().Name(), "ent.node"; got != want {
+		t.Errorf("Type().Name() = %q, want %q", got, want)
+	}
+	if v.Unbox() != v {
+		t.Errorf("Unbox() = %#v, want the wrapper itself", v.Unbox())
+	}
+	if v.(interface{ Hash() uint32 }).Hash() != 1 {
+		t.Errorf("Hash() = %d, want 1", v.(interface{ Hash() uint32 }).Hash())
+	}
+	if !v.(interface{ Equals(vm.Value) bool }).Equals(WrapNode(n)) {
+		t.Errorf("Equals on the same node = false, want true")
+	}
+	if v.(interface{ Equals(vm.Value) bool }).Equals(WrapNode(New().Add(execVar()))) {
+		t.Errorf("Equals on a distinct node = true, want false")
+	}
+	if v == vm.NIL || !vm.IsTruthy(v) {
+		t.Errorf("wrapped node is not truthy")
+	}
+	if _, err := v.Type().Box(nil); err == nil {
+		t.Errorf("ent.node Box succeeded, want an error")
+	}
+}
+
+func TestUnwrapNodeRejections(t *testing.T) {
+	cases := map[string]vm.Value{
+		"go nil":     nil,
+		"nil value":  vm.NIL,
+		"string":     vm.String("<ent.node 1>"),
+		"wrong type": vm.MakeInt(1),
+	}
+	for name, v := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got, ok := UnwrapNode(v); ok || got != nil {
+				t.Fatalf("UnwrapNode(%#v) = (%v, true), want (nil, false)", v, got)
+			}
+		})
+	}
+
+	// A wrapper whose node is nil must also be rejected.
+	if got, ok := UnwrapNode(&nodeValue{node: nil}); ok || got != nil {
+		t.Fatalf("UnwrapNode(nil-node wrapper) = (%v, true), want (nil, false)", got)
 	}
 }

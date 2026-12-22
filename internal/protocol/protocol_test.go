@@ -2,33 +2,40 @@ package protocol
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/nooga/let-go/pkg/vm"
+
 	"ent/internal/graph"
 )
 
-func TestExecRequestString(t *testing.T) {
-	g := graph.New()
-	node := g.Add(graph.StringCommand("date"))
-	node.Name = "date2"
+// execVar builds a test operator var for protocol-level node construction.
+func execVar() *vm.Var { return vm.NewVar(nil, "ent.core", "exec") }
 
-	got, err := json.Marshal(ExecRequest(1, node))
+// formJSON builds a node, encodes it, and returns the marshaled request form.
+func formJSON(t *testing.T, op string, args ...vm.Value) string {
+	t.Helper()
+	node := graph.New().Add(execVar(), args...)
+	req, err := NodeRequest(7, node, op, args...)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("NodeRequest: %v", err)
 	}
-	want := `{"request_id":1,"node":{"id":1,"name":"date2"},"request":["exec","date"]}`
-	if string(got) != want {
-		t.Fatalf("marshal = %s, want %s", got, want)
+	raw, err := json.Marshal(req.Request)
+	if err != nil {
+		t.Fatalf("marshal request form: %v", err)
 	}
+	return string(raw)
 }
 
-func TestExecRequestAnonymousNode(t *testing.T) {
+func TestNodeRequestStringCommand(t *testing.T) {
 	g := graph.New()
-	node := g.Add(graph.StringCommand("date"))
+	node := g.Add(execVar(), vm.String("date"))
 
-	got, err := json.Marshal(ExecRequest(1, node))
+	got, err := json.Marshal(mustRequest(t, 1, node))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,12 +45,12 @@ func TestExecRequestAnonymousNode(t *testing.T) {
 	}
 }
 
-func TestExecRequestList(t *testing.T) {
+func TestNodeRequestVectorCommandNamed(t *testing.T) {
 	g := graph.New()
-	node := g.Add(graph.ListCommand([]string{"date", "+%Y%m%d-%H%M%S"}))
+	node := g.Add(execVar(), vm.NewArrayVector([]vm.Value{vm.String("date"), vm.String("+%Y%m%d-%H%M%S")}))
 	node.Name = "date2"
 
-	got, err := json.Marshal(ExecRequest(4, node))
+	got, err := json.Marshal(mustRequest(t, 4, node))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +58,143 @@ func TestExecRequestList(t *testing.T) {
 	if string(got) != want {
 		t.Fatalf("marshal = %s, want %s", got, want)
 	}
+}
+
+func mustRequest(t *testing.T, id int, node *graph.Node) Request {
+	t.Helper()
+	req, err := NodeRequest(id, node, "exec", node.Args...)
+	if err != nil {
+		t.Fatalf("NodeRequest: %v", err)
+	}
+	return req
+}
+
+func TestNodeRequestScalars(t *testing.T) {
+	cases := []struct {
+		name string
+		arg  vm.Value
+		want string
+	}{
+		{"nil sentinel", vm.NIL, `["exec",null]`},
+		{"go nil", nil, `["exec",null]`},
+		{"true", vm.TRUE, `["exec",true]`},
+		{"false", vm.FALSE, `["exec",false]`},
+		{"int", vm.MakeInt(42), `["exec",42]`},
+		{"float", vm.Float(3.5), `["exec",3.5]`},
+		{"float32", vm.Float32(2.5), `["exec",2.5]`},
+		{"string", vm.String("x"), `["exec","x"]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formJSON(t, "exec", tc.arg); got != tc.want {
+				t.Fatalf("form = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNodeRequestCollections(t *testing.T) {
+	big := make([]vm.Value, 40)
+	wantBig := make([]string, 40)
+	for i := range big {
+		big[i] = vm.MakeInt(i + 1)
+		wantBig[i] = fmt.Sprintf("%d", i+1)
+	}
+
+	emptyLazy := emptyLazySeq(t)
+
+	cases := []struct {
+		name string
+		arg  vm.Value
+		want string
+	}{
+		{"array vector", vm.NewArrayVector([]vm.Value{vm.String("a"), vm.String("b")}), `["exec",["a","b"]]`},
+		{"persistent vector >32", vm.NewPersistentVector(big), `["exec",[` + strings.Join(wantBig, ",") + `]]`},
+		{"list", vm.NewList([]vm.Value{vm.String("a"), vm.String("b")}), `["exec",["a","b"]]`},
+		{"cons", vm.NewCons(vm.String("a"), vm.NewList([]vm.Value{vm.String("b")}).(vm.Seq)), `["exec",["a","b"]]`},
+		{"empty vector", vm.NewArrayVector(nil), `["exec",[]]`},
+		{"empty list", vm.NewList(nil), `["exec",[]]`},
+		{"empty lazy seq", emptyLazy, `["exec",[]]`},
+		{"map type", vm.Map{vm.String("k"): vm.String("v")}, `["exec",{"k":"v"}]`},
+		{"persistent map", vm.NewPersistentMap([]vm.Value{vm.String("k"), vm.String("v")}), `["exec",{"k":"v"}]`},
+		{"sorted map", vm.NewSortedMap(nil, []vm.Value{vm.String("b"), vm.MakeInt(2), vm.String("a"), vm.MakeInt(1)}), `["exec",{"a":1,"b":2}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formJSON(t, "exec", tc.arg); got != tc.want {
+				t.Fatalf("form = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNodeRequestRejections(t *testing.T) {
+	failingLazy := failingLazySeq(t)
+	thunk, err := vm.NativeFnType.Wrap(func([]vm.Value) (vm.Value, error) { return vm.NIL, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordType := vm.NewRecordType("Point", []vm.Keyword{vm.Keyword("x")})
+	record := vm.NewRecord(recordType, vm.NewPersistentMap([]vm.Value{vm.Keyword("x"), vm.MakeInt(1)}))
+
+	opaque := graph.WrapNode(graph.New().Add(execVar(), vm.String("x")))
+	cases := []struct {
+		name string
+		arg  vm.Value
+	}{
+		{"opaque ent.node", opaque},
+		{"NaN float", vm.Float(math.NaN())},
+		{"Inf float", vm.Float(math.Inf(1))},
+		{"NaN float32", vm.Float32(math.NaN())},
+		{"non-string map key", vm.Map{vm.MakeInt(1): vm.String("v")}},
+		{"persistent map non-string key", vm.NewPersistentMap([]vm.Value{vm.MakeInt(1), vm.String("v")})},
+		{"go set", vm.Set{vm.String("a"): struct{}{}}},
+		{"persistent set", vm.NewPersistentSet([]vm.Value{vm.String("a")})},
+		{"record", record},
+		{"failing lazy seq", failingLazy},
+		{"function", thunk},
+		{"keyword", vm.Keyword("k")},
+		{"symbol", vm.Symbol("s")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := graph.New().Add(execVar(), tc.arg)
+			if _, err := NodeRequest(1, node, "exec", tc.arg); err == nil {
+				t.Fatalf("NodeRequest accepted %T, want an error", tc.arg)
+			}
+		})
+	}
+}
+
+func TestNodeRequestRejectsInvalidNode(t *testing.T) {
+	if _, err := NodeRequest(1, nil, "exec"); err == nil {
+		t.Fatal("NodeRequest(nil) succeeded, want an error")
+	}
+	if _, err := NodeRequest(1, graph.New().Add(execVar()), ""); err == nil {
+		t.Fatal("NodeRequest with empty op succeeded, want an error")
+	}
+}
+
+// emptyLazySeq returns a lazy seq whose thunk yields nothing.
+func emptyLazySeq(t *testing.T) vm.Value {
+	t.Helper()
+	thunk, err := vm.NativeFnType.Wrap(func([]vm.Value) (vm.Value, error) { return vm.NIL, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vm.NewLazySeq(thunk.(vm.Fn))
+}
+
+// failingLazySeq returns a lazy seq whose realization errors.
+func failingLazySeq(t *testing.T) vm.Value {
+	t.Helper()
+	thunk, err := vm.NativeFnType.Wrap(func([]vm.Value) (vm.Value, error) {
+		return vm.NIL, fmt.Errorf("boom")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vm.NewLazySeq(thunk.(vm.Fn))
 }
 
 func TestBootstrapRequest(t *testing.T) {

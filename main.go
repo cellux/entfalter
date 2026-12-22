@@ -35,7 +35,7 @@ func run(args []string) int {
 		return 1
 	}
 
-	if err := engine.Run(sessionFactory(cfg), g, os.Stdout); err != nil {
+	if err := engine.Run(sessionFactory(cfg), g, engine.DefaultReporter()); err != nil {
 		if errors.Is(err, engine.ErrNodeFailed) {
 			// The failing response was already forwarded to stdout.
 			return 1

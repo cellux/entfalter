@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nooga/let-go/pkg/vm"
+
+	"ent/internal/core"
 	"ent/internal/engine"
 	"ent/internal/graph"
 	"ent/internal/protocol"
@@ -121,8 +124,12 @@ func TestStartRoundTripAndInheritedEnvironment(t *testing.T) {
 	}
 
 	g := graph.New()
-	node := g.Add(graph.StringCommand(`printf '%s' "$ENT_LOCAL_EXECUTOR_TEST"`))
-	if err := r.Send(protocol.ExecRequest(1, node)); err != nil {
+	node := g.Add(core.ExecVar(), vm.String(`printf '%s' "$ENT_LOCAL_EXECUTOR_TEST"`))
+	req, err := protocol.NodeRequest(1, node, "exec", node.Args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Send(req); err != nil {
 		t.Fatal(err)
 	}
 	line, err = r.Receive()
@@ -152,11 +159,11 @@ func TestEngineRunOverLocalSession(t *testing.T) {
 	}
 
 	g := graph.New()
-	g.Add(graph.StringCommand("printf local"))
+	g.Add(core.ExecVar(), vm.String("printf local"))
 	var out bytes.Buffer
 	err := engine.Run(func() (engine.Session, error) {
 		return Start(python.Stub())
-	}, g, &out)
+	}, g, engine.NewJSONLReporter(&out))
 	if err != nil {
 		t.Fatalf("engine.Run: %v", err)
 	}

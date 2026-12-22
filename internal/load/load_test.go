@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/nooga/let-go/pkg/rt"
+	"github.com/nooga/let-go/pkg/vm"
 
+	"ent/internal/core"
 	"ent/internal/graph"
 )
 
@@ -29,14 +31,16 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// nodeSpec describes the expected shape of one graph node.
+// nodeSpec describes the expected shape of one graph node. shell is true for a
+// string command (Args[0] is a single vm.String); otherwise Args[0] is a
+// sequential collection flattened into argv.
 type nodeSpec struct {
 	name  string
 	shell bool
 	argv  []string
 }
 
-// mustLoad loads src and fails the test on error.
+// mustLoad loads src from "test.ent" and fails on error.
 func mustLoad(t *testing.T, src string) *graph.Graph {
 	t.Helper()
 	g, err := Source("test.ent", src)
@@ -44,6 +48,35 @@ func mustLoad(t *testing.T, src string) *graph.Graph {
 		t.Fatalf("Source(%q): %v", src, err)
 	}
 	return g
+}
+
+// flattenArg converts a node's single argument into an argument vector.
+func flattenArg(t *testing.T, v vm.Value) []string {
+	t.Helper()
+	if s, ok := v.(vm.String); ok {
+		return []string{string(s)}
+	}
+	var seq vm.Seq
+	switch x := v.(type) {
+	case vm.Seq:
+		seq = x
+	case vm.Sequable:
+		seq = x.Seq()
+	default:
+		t.Fatalf("node arg has type %T, want string or sequential", v)
+	}
+	var out []string
+	for s := seq; s != nil; s = s.Next() {
+		if s == vm.EmptyList {
+			break
+		}
+		str, ok := s.First().(vm.String)
+		if !ok {
+			t.Fatalf("node arg element has type %T, want vm.String", s.First())
+		}
+		out = append(out, string(str))
+	}
+	return out
 }
 
 // checkNodes compares the graph's nodes with want, in order.
@@ -58,25 +91,36 @@ func checkNodes(t *testing.T, g *graph.Graph, want []nodeSpec) {
 		if n.ID != i+1 {
 			t.Errorf("node %d ID = %d, want %d", i, n.ID, i+1)
 		}
+		if n.Op != core.ExecVar() {
+			t.Errorf("node %d op = %v, want #'ent.core/exec", i, n.Op)
+		}
 		if n.Name != w.name {
 			t.Errorf("node %d name = %q, want %q", i, n.Name, w.name)
 		}
-		if n.Command.Shell != w.shell {
-			t.Errorf("node %d shell = %v, want %v", i, n.Command.Shell, w.shell)
+		if len(n.Args) != 1 {
+			t.Fatalf("node %d has %d args, want 1", i, len(n.Args))
 		}
-		if !reflect.DeepEqual(n.Command.Argv, w.argv) {
-			t.Errorf("node %d argv = %v, want %v", i, n.Command.Argv, w.argv)
+		_, isString := n.Args[0].(vm.String)
+		if isString != w.shell {
+			t.Errorf("node %d shell = %v, want %v", i, isString, w.shell)
+		}
+		if got := flattenArg(t, n.Args[0]); !reflect.DeepEqual(got, w.argv) {
+			t.Errorf("node %d argv = %v, want %v", i, got, w.argv)
 		}
 	}
 }
 
-// shellCommands returns argv[0] of every shell node, in order.
+// shellCommands returns the single string argument of every node, in order.
+// It is used where every node is known to be a string command.
 func shellCommands(g *graph.Graph) []string {
 	var out []string
 	for _, n := range g.Nodes() {
-		if n.Command.Shell {
-			out = append(out, n.Command.Argv[0])
+		s, ok := n.Args[0].(vm.String)
+		if !ok {
+			out = append(out, "<non-string>")
+			continue
 		}
+		out = append(out, string(s))
 	}
 	return out
 }
@@ -113,6 +157,26 @@ func TestOtherOrderedSequentialCollections(t *testing.T) {
 		{shell: false, argv: []string{"echo", "1"}},
 		{shell: false, argv: []string{"echo", "hi"}},
 	})
+}
+
+// TestExecNormalizesToVector verifies every accepted sequential form is stored
+// as a plain let-go vector, not the original list/lazy seq.
+func TestExecNormalizesToVector(t *testing.T) {
+	g := mustLoad(t, `
+(exec '("a" "b"))
+(exec (list "a" "b"))
+(exec (concat ["a"] ["b"]))
+(exec (cons "a" ["b"]))
+(exec (map str ["a" "b"]))
+(exec (rest ["x" "a" "b"]))
+`)
+	for _, n := range g.Nodes() {
+		switch n.Args[0].(type) {
+		case vm.ArrayVector, vm.PersistentVector, *vm.PersistentVector:
+		default:
+			t.Errorf("node %d arg type = %T, want a vector", n.ID, n.Args[0])
+		}
+	}
 }
 
 func TestCreationOrderAcrossControlFlow(t *testing.T) {
@@ -212,9 +276,20 @@ func TestNamingLispSymbolCharacters(t *testing.T) {
 	})
 }
 
-func TestNamingShadowedExec(t *testing.T) {
-	g := mustLoad(t, `(def exec (exec "date"))`)
+// TestNamingShadowingSemantics pins the standard Clojure :refer :all behavior:
+// a var shadowing refer fails when the def name is interned before the RHS is
+// evaluated, while a let-bound value may be def'd under exec's name.
+func TestNamingShadowingSemantics(t *testing.T) {
+	if _, err := Source("test.ent", `(def exec (exec "date"))`); err == nil {
+		t.Fatal("(def exec (exec \"date\")) succeeded, want a clean error")
+	}
+
+	g := mustLoad(t, `(let [n (exec "date")] (def exec n))`)
 	checkNodes(t, g, []nodeSpec{{name: "exec", shell: true, argv: []string{"date"}}})
+
+	// The next load must still see the original ent.core/exec intact.
+	again := mustLoad(t, `(exec "uptime")`)
+	checkNodes(t, again, []nodeSpec{{name: "", shell: true, argv: []string{"uptime"}}})
 }
 
 func TestNamingFinalBindingWinsNodeToNode(t *testing.T) {
@@ -252,37 +327,63 @@ func TestNamingMultipleNamesError(t *testing.T) {
 	}
 }
 
-func TestInvalidExecArguments(t *testing.T) {
-	cases := map[string]string{
-		"zero args":            `(exec)`,
-		"two args":             `(exec "a" "b")`,
-		"nil":                  `(exec nil)`,
-		"integer":              `(exec 1)`,
-		"boolean":              `(exec true)`,
-		"keyword":              `(exec :k)`,
-		"function":             `(exec (fn [] 1))`,
-		"node":                 `(exec (exec "a"))`,
-		"map":                  `(exec {:a "b"})`,
-		"set":                  `(exec #{"a" "b"})`,
-		"record":               `(do (defrecord Point [x y]) (exec (Point. 1 2)))`,
-		"empty vector":         `(exec [])`,
-		"empty list":           `(exec '())`,
-		"empty rest":           `(exec (rest ["a"]))`,
-		"non-string element":   `(exec ["a" 2])`,
-		"nil argv element":     `(exec ["a" nil])`,
-		"mid-sequence failure": `(exec (cons "ok" (lazy-seq (throw (ex-info "boom" {})))))`,
-	}
-	for name, src := range cases {
+func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
+	for _, name := range []string{"add-node*", "node-op*", "node-args*", "rpc*", "run-node"} {
 		t.Run(name, func(t *testing.T) {
-			g, err := Source("test.ent", src)
+			_, err := Source("test.ent", fmt.Sprintf("(%s)", name))
 			if err == nil {
-				t.Fatalf("Source(%q) succeeded, want error", src)
+				t.Fatalf("%s resolved in a .ent file, want an unresolved-symbol error", name)
+			}
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("error = %q, want it to mention %s", err, name)
+			}
+		})
+	}
+}
+
+func TestInvalidExecArguments(t *testing.T) {
+	// wantType is a substring expected in the error, or "" to skip the check.
+	cases := map[string]struct {
+		src      string
+		wantType string
+		wantIdx  string
+	}{
+		"zero args":            {src: `(exec)`},
+		"two args":             {src: `(exec "a" "b")`},
+		"nil":                  {src: `(exec nil)`, wantType: "nil"},
+		"integer":              {src: `(exec 1)`, wantType: "Int"},
+		"boolean":              {src: `(exec true)`, wantType: "Boolean"},
+		"keyword":              {src: `(exec :k)`, wantType: "Keyword"},
+		"function":             {src: `(exec (fn [] 1))`, wantType: "Fn"},
+		"node":                 {src: `(exec (exec "a"))`, wantType: "ent.node"},
+		"map":                  {src: `(exec {:a "b"})`, wantType: "Map"},
+		"set":                  {src: `(exec #{"a" "b"})`, wantType: "Set"},
+		"record":               {src: `(do (defrecord Point [x y]) (exec (Point. 1 2)))`, wantType: "Point"},
+		"empty vector":         {src: `(exec [])`},
+		"empty list":           {src: `(exec '())`},
+		"empty rest":           {src: `(exec (rest ["a"]))`},
+		"non-string element":   {src: `(exec ["a" 2])`, wantType: "Int", wantIdx: "element 1"},
+		"nil argv element":     {src: `(exec ["a" nil])`, wantType: "nil", wantIdx: "element 1"},
+		"mid-sequence failure": {src: `(exec (cons "ok" (lazy-seq (throw (ex-info "boom" {})))))`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			g, err := Source("test.ent", tc.src)
+			if err == nil {
+				t.Fatalf("Source(%q) succeeded, want error", tc.src)
 			}
 			if g != nil {
 				t.Errorf("graph = %v, want nil on error", g)
 			}
-			if !strings.Contains(err.Error(), "test.ent") {
-				t.Errorf("error = %q, want it to include the filename", err)
+			msg := err.Error()
+			if !strings.Contains(msg, "test.ent") {
+				t.Errorf("error = %q, want it to include the filename", msg)
+			}
+			if tc.wantType != "" && !strings.Contains(msg, tc.wantType) {
+				t.Errorf("error = %q, want it to mention type %q", msg, tc.wantType)
+			}
+			if tc.wantIdx != "" && !strings.Contains(msg, tc.wantIdx) {
+				t.Errorf("error = %q, want it to mention %q", msg, tc.wantIdx)
 			}
 		})
 	}
@@ -453,6 +554,59 @@ func TestCurrentNSRestored(t *testing.T) {
 	}
 }
 
+func TestScriptNamespaceName(t *testing.T) {
+	cases := map[string]string{
+		"examples/exec.ent":       "ent.scripts.exec",
+		"../../examples/exec.ent": "ent.scripts.exec",
+		"core.ent":                "ent.scripts.core",
+		"my-host_1.ent":           "ent.scripts.my-host_1",
+		"script":                  "ent.scripts.script",
+	}
+	for filename, wantNS := range cases {
+		g, err := Source(filename, `(exec (str *ns*))`)
+		if err != nil {
+			t.Fatalf("Source(%q): %v", filename, err)
+		}
+		if got := flattenArg(t, g.Nodes()[0].Args[0]); len(got) != 1 || !strings.Contains(got[0], wantNS) {
+			t.Errorf("Source(%q) namespace = %v, want it to contain %q", filename, got, wantNS)
+		}
+	}
+}
+
+func TestInvalidScriptFilenames(t *testing.T) {
+	for i, filename := range []string{"", ".", "..", "dir/", ".ent", "123.ent", "foo.bar.ent", "foo.lg", "my file.ent"} {
+		t.Run(fmt.Sprintf("%d_%q", i, filename), func(t *testing.T) {
+			g, err := Source(filename, `(exec "date")`)
+			if err == nil {
+				t.Fatalf("Source(%q) succeeded, want a validation error", filename)
+			}
+			if g != nil {
+				t.Errorf("graph = %v, want nil on validation error", g)
+			}
+			if !strings.Contains(err.Error(), filename) {
+				t.Errorf("error = %q, want it to include %q", err, filename)
+			}
+		})
+	}
+}
+
+func TestEntCoreSurvivesLoads(t *testing.T) {
+	if rt.LookupNS(core.NamespaceName) == nil {
+		t.Fatal("ent.core was not created at init")
+	}
+	for i := 0; i < 5; i++ {
+		mustLoad(t, `(exec "date")`)
+	}
+	if rt.LookupNS(core.NamespaceName) == nil {
+		t.Fatal("ent.core was removed by a load")
+	}
+	// exec must still work after many script namespaces were created/removed.
+	g := mustLoad(t, `(exec "uptime")`)
+	if g.Len() != 1 {
+		t.Fatalf("got %d nodes, want 1", g.Len())
+	}
+}
+
 func TestNamespacesDoNotLeak(t *testing.T) {
 	before := len(rt.AllNSes())
 	for i := 0; i < 25; i++ {
@@ -468,27 +622,36 @@ func TestNamespacesDoNotLeak(t *testing.T) {
 
 func TestConcurrentLoads(t *testing.T) {
 	const workers = 8
-	var wg sync.WaitGroup
-	results := make([]*graph.Graph, workers)
-	errs := make([]error, workers)
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			results[i], errs[i] = Source("test.ent", `(def only (exec "date"))`)
-		}(i)
-	}
-	wg.Wait()
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("worker %d: %v", i, err)
-		}
-		if results[i].Len() != 1 {
-			t.Fatalf("worker %d: got %d nodes, want 1", i, results[i].Len())
-		}
-		if results[i].Nodes()[0].Name != "only" {
-			t.Fatalf("worker %d: node name = %q, want only", i, results[i].Nodes()[0].Name)
-		}
+
+	for _, sameName := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sameName=%v", sameName), func(t *testing.T) {
+			var wg sync.WaitGroup
+			results := make([]*graph.Graph, workers)
+			errs := make([]error, workers)
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					filename := "test.ent"
+					if !sameName {
+						filename = fmt.Sprintf("worker_%d.ent", i)
+					}
+					results[i], errs[i] = Source(filename, `(def only (exec "date"))`)
+				}(i)
+			}
+			wg.Wait()
+			for i, err := range errs {
+				if err != nil {
+					t.Fatalf("worker %d: %v", i, err)
+				}
+				if results[i].Len() != 1 {
+					t.Fatalf("worker %d: got %d nodes, want 1", i, results[i].Len())
+				}
+				if results[i].Nodes()[0].Name != "only" {
+					t.Fatalf("worker %d: node name = %q, want only", i, results[i].Nodes()[0].Name)
+				}
+			}
+		})
 	}
 }
 

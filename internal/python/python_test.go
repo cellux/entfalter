@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nooga/let-go/pkg/vm"
+
+	"ent/internal/core"
 	"ent/internal/graph"
 	"ent/internal/protocol"
 	"ent/internal/python"
@@ -53,10 +56,14 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	}
 
 	g := graph.New()
-	execNode := func(requestID int, cmd graph.Command) protocol.Response {
+	execNode := func(requestID int, args ...vm.Value) protocol.Response {
 		t.Helper()
-		node := g.Add(cmd)
-		if err := enc.Encode(protocol.ExecRequest(requestID, node)); err != nil {
+		node := g.Add(core.ExecVar(), args...)
+		req, err := protocol.NodeRequest(requestID, node, "exec", args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.Encode(req); err != nil {
 			t.Fatal(err)
 		}
 		var r protocol.Response
@@ -67,7 +74,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	}
 
 	t.Run("string command", func(t *testing.T) {
-		r := execNode(1, graph.StringCommand("printf shell"))
+		r := execNode(1, vm.String("printf shell"))
 		if r.Error != nil {
 			t.Fatalf("error = %+v", r.Error)
 		}
@@ -77,7 +84,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	})
 
 	t.Run("list command", func(t *testing.T) {
-		r := execNode(2, graph.ListCommand([]string{"/bin/sh", "-c", "printf list"}))
+		r := execNode(2, vm.NewArrayVector([]vm.Value{vm.String("/bin/sh"), vm.String("-c"), vm.String("printf list")}))
 		if r.Error != nil {
 			t.Fatalf("error = %+v", r.Error)
 		}
@@ -87,7 +94,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	})
 
 	t.Run("nonzero status is a result", func(t *testing.T) {
-		r := execNode(3, graph.StringCommand("exit 7"))
+		r := execNode(3, vm.String("exit 7"))
 		if r.Error != nil {
 			t.Fatalf("error = %+v", r.Error)
 		}
@@ -97,7 +104,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	})
 
 	t.Run("OSError is an error response", func(t *testing.T) {
-		r := execNode(4, graph.ListCommand([]string{"/nonexistent/ent-test-binary"}))
+		r := execNode(4, vm.NewArrayVector([]vm.Value{vm.String("/nonexistent/ent-test-binary")}))
 		if r.Result != nil {
 			t.Fatalf("result = %+v, want nil", r.Result)
 		}
