@@ -129,7 +129,7 @@ func shellCommands(g *graph.Graph) []string {
 func TestStringAndVectorCommands(t *testing.T) {
 	g := mustLoad(t, `
 (exec "date")
-(def date2 (exec ["date" "+%Y%m%d-%H%M%S"]))
+(named :date2 (exec ["date" "+%Y%m%d-%H%M%S"]))
 (exec "")
 (exec ["echo" ""])
 `)
@@ -225,127 +225,131 @@ func TestOpaqueNodeValueSemantics(t *testing.T) {
 	}
 }
 
-func TestNamingNestedDefs(t *testing.T) {
+// TestDefDoesNotNameNodes pins the explicit-naming contract: plain def has zero
+// graph-naming side effects, so several names may refer to one node.
+func TestDefDoesNotNameNodes(t *testing.T) {
 	g := mustLoad(t, `
-(when true (def w (exec "w")))
-(do (def d (exec "d")))
-(if true (def i (exec "i")))
+(def a (exec "x"))
+(def b a)
+(def c (assoc a :extra 1))
 `)
-	checkNodes(t, g, []nodeSpec{
-		{name: "w", shell: true, argv: []string{"w"}},
-		{name: "d", shell: true, argv: []string{"d"}},
-		{name: "i", shell: true, argv: []string{"i"}},
-	})
-}
-
-func TestNamingLexicalBindingsDoNotName(t *testing.T) {
-	g := mustLoad(t, `(let [x (exec "x")] x)`)
 	checkNodes(t, g, []nodeSpec{{name: "", shell: true, argv: []string{"x"}}})
 }
 
-func TestNamingSkipsPrivateVars(t *testing.T) {
+// TestNamedTagsNodes covers (named key node) at top level with keyword and
+// string keys, and verifies unnamed nodes stay unnamed.
+func TestNamedTagsNodes(t *testing.T) {
 	g := mustLoad(t, `
-(def ^:private step (exec "date"))
-(def public (exec "uptime"))
+(named :first (exec "a"))
+(named "second" (exec "b"))
+(exec "c")
 `)
 	checkNodes(t, g, []nodeSpec{
-		{name: "", shell: true, argv: []string{"date"}},
-		{name: "public", shell: true, argv: []string{"uptime"}},
+		{name: "first", shell: true, argv: []string{"a"}},
+		{name: "second", shell: true, argv: []string{"b"}},
+		{name: "", shell: true, argv: []string{"c"}},
 	})
 }
 
-func TestNamingSkipsUnboundVars(t *testing.T) {
-	g := mustLoad(t, `(def a)`)
-	if g.Len() != 0 {
-		t.Fatalf("got %d nodes, want 0", g.Len())
-	}
-}
-
-func TestNamingIgnoresNonNodeVars(t *testing.T) {
+// TestNamedReturnsNodeIdentity proves named returns the same canonical node so
+// its value can be bound and reused.
+func TestNamedReturnsNodeIdentity(t *testing.T) {
 	g := mustLoad(t, `
-(def s "x")
-(def n 5)
-(def f (fn [] 1))
-(def v [(exec "a")])
-`)
-	checkNodes(t, g, []nodeSpec{{name: "", shell: true, argv: []string{"a"}}})
-}
-
-func TestNamingLispSymbolCharacters(t *testing.T) {
-	g := mustLoad(t, `
-(def date-2 (exec "a"))
-(def install-pkg! (exec "b"))
-`)
-	checkNodes(t, g, []nodeSpec{
-		{name: "date-2", shell: true, argv: []string{"a"}},
-		{name: "install-pkg!", shell: true, argv: []string{"b"}},
-	})
-}
-
-// TestNamingShadowingSemantics pins the standard Clojure :refer :all behavior:
-// a var shadowing refer fails when the def name is interned before the RHS is
-// evaluated, while a let-bound value may be def'd under exec's name.
-func TestNamingShadowingSemantics(t *testing.T) {
-	if _, err := Source("test.ent", `(def exec (exec "date"))`); err == nil {
-		t.Fatal("(def exec (exec \"date\")) succeeded, want a clean error")
-	}
-
-	g := mustLoad(t, `(let [n (exec "date")] (def exec n))`)
-	checkNodes(t, g, []nodeSpec{{name: "exec", shell: true, argv: []string{"date"}}})
-
-	// The next load must still see the original ent.core/exec intact.
-	again := mustLoad(t, `(exec "uptime")`)
-	checkNodes(t, again, []nodeSpec{{name: "", shell: true, argv: []string{"uptime"}}})
-}
-
-func TestNamingFinalBindingWinsNodeToNode(t *testing.T) {
-	g := mustLoad(t, `
-(def a (exec "first"))
-(def a (exec "second"))
-`)
-	checkNodes(t, g, []nodeSpec{
-		{name: "", shell: true, argv: []string{"first"}},
-		{name: "a", shell: true, argv: []string{"second"}},
-	})
-}
-
-func TestNamingFinalBindingWinsNodeToNonNode(t *testing.T) {
-	g := mustLoad(t, `
-(def a (exec "first"))
-(def a "not-a-node")
-`)
-	checkNodes(t, g, []nodeSpec{{name: "", shell: true, argv: []string{"first"}}})
-}
-
-func TestNamingMultipleNamesError(t *testing.T) {
-	_, err := Source("test.ent", `
-(def a (exec "x"))
+(def a (named :a (exec "x")))
 (def b a)
 `)
-	if err == nil {
-		t.Fatal("expected an error")
-	}
-	if !strings.Contains(err.Error(), "a, b") {
-		t.Errorf("error = %q, want it to list names a, b", err)
-	}
-	if !strings.Contains(err.Error(), "test.ent") {
-		t.Errorf("error = %q, want it to include the filename", err)
+	if g.Len() != 1 || g.Nodes()[0].Name != "a" {
+		t.Fatalf("nodes = %v, want one node named a", g.Nodes())
 	}
 }
 
-// TestAssocNodeBindingSharesIdentity proves the pointer-identity invariant end
-// to end: binding the result of (assoc node :k v) to a second name must still
-// refer to the same canonical graph node, so AssignNames rejects the duplicate.
-func TestAssocNodeBindingSharesIdentity(t *testing.T) {
-	_, err := Source("test.ent", `
-(def a (exec "x"))
-(def b (assoc a :extra 1))
-`)
-	if err == nil {
-		t.Fatal("expected a multiple-names error")
+// TestNamedInsideGraphMacro verifies (graph ...) captures the node in its own
+// sub-graph, so the name is attached inside the sub-graph, not the outer graph.
+func TestNamedInsideGraphMacro(t *testing.T) {
+	g := mustLoad(t, `(with-cleanup (graph (named :x (exec "y"))) (exec "c"))`)
+	body, ok := graph.UnwrapGraph(g.Nodes()[0].Args[0])
+	if !ok {
+		t.Fatal("body is not an ent.graph")
 	}
-	if !strings.Contains(err.Error(), "a, b") {
-		t.Errorf("error = %q, want it to list names a, b", err)
+	if body.Nodes()[0].Name != "x" {
+		t.Fatalf("body node name = %q, want x", body.Nodes()[0].Name)
+	}
+	if g.Nodes()[0].Name != "" {
+		t.Fatalf("outer with-cleanup node name = %q, want empty", g.Nodes()[0].Name)
+	}
+}
+
+// TestNamedInsideParallel verifies each branch names its own node and the
+// parallel node exposes them through :nodes.
+func TestNamedInsideParallel(t *testing.T) {
+	g := mustLoad(t, `(parallel (named :a (exec "x")) (named :b (exec "y")))`)
+	if g.Len() != 1 {
+		t.Fatalf("outer graph has %d nodes, want 1", g.Len())
+	}
+	p := g.Nodes()[0]
+	if p.Op.VarName() != "parallel" {
+		t.Fatalf("op = %s, want parallel", p.Op.VarName())
+	}
+	m, ok := p.Data.ValueAt(vm.Keyword("nodes")).(*vm.PersistentMap)
+	if !ok {
+		t.Fatalf(":nodes = %T, want a map", p.Data.ValueAt(vm.Keyword("nodes")))
+	}
+	for _, name := range []string{"a", "b"} {
+		node, ok := graph.UnwrapNode(m.ValueAt(vm.Keyword(name)))
+		if !ok || node.Name != name {
+			t.Fatalf(":nodes[%s] = %v (ok=%v), want the named node", name, node, ok)
+		}
+	}
+}
+
+func TestNamedRejectsInvalidKeys(t *testing.T) {
+	for name, src := range map[string]string{
+		"namespaced keyword": `(named :a/b (exec "x"))`,
+		"empty string":       `(named "" (exec "x"))`,
+		"leading colon":      `(named ":a" (exec "x"))`,
+		"slash":              `(named "a/b" (exec "x"))`,
+		"space":              `(named "a b" (exec "x"))`,
+		"non-key":            `(named 5 (exec "x"))`,
+		"non-node":           `(named :a "x")`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Source("test.ent", src); err == nil {
+				t.Fatalf("Source(%q) succeeded, want an error", src)
+			}
+		})
+	}
+}
+
+func TestNamedRejectsDuplicateAndRename(t *testing.T) {
+	if _, err := Source("test.ent", `(named :a (exec "x")) (named :a (exec "y"))`); err == nil {
+		t.Fatal("duplicate name succeeded, want an error")
+	} else if !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("error = %q, want a duplicate-name error", err)
+	}
+
+	if _, err := Source("test.ent", `(def n (exec "x")) (named :a n) (named :b n)`); err == nil {
+		t.Fatal("rename succeeded, want an error")
+	} else if !strings.Contains(err.Error(), "already named") {
+		t.Fatalf("error = %q, want a rename error", err)
+	}
+}
+
+// TestAssocSharesCanonicalIdentity proves the pointer-identity invariant end to
+// end: (assoc (named :a node) :k v) still wraps the same canonical graph node,
+// so naming it again is a rename and is rejected.
+func TestAssocSharesCanonicalIdentity(t *testing.T) {
+	_, err := Source("test.ent", `(named :b (assoc (named :a (exec "x")) :extra 1))`)
+	if err == nil {
+		t.Fatal("expected a rename error")
+	}
+	if !strings.Contains(err.Error(), "already named") {
+		t.Errorf("error = %q, want a rename error", err)
+	}
+
+	// An unnamed node remains nameable through assoc.
+	g := mustLoad(t, `(named :b (assoc (exec "x") :extra 1))`)
+	if g.Len() != 1 || g.Nodes()[0].Name != "b" {
+		t.Fatalf("nodes = %v, want one node named b", g.Nodes())
 	}
 }
 
@@ -356,7 +360,7 @@ func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
 		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
 		"graph?*", "node?*",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
-		"resolve-node*",
+		"resolve-node*", "name-node*", "parallel-branch*", "parallel-node*", "run-parallel*",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Source("test.ent", fmt.Sprintf("(%s)", name))
@@ -553,7 +557,7 @@ func TestHermeticStdoutStaysClean(t *testing.T) {
 }
 
 func TestNamespaceIsolationBetweenLoads(t *testing.T) {
-	first := mustLoad(t, `(def leaked (exec "a"))`)
+	first := mustLoad(t, `(named :leaked (exec "a"))`)
 	if first.Nodes()[0].Name != "leaked" {
 		t.Fatalf("first load node name = %q, want leaked", first.Nodes()[0].Name)
 	}
@@ -664,7 +668,7 @@ func TestConcurrentLoads(t *testing.T) {
 					if !sameName {
 						filename = fmt.Sprintf("worker_%d.ent", i)
 					}
-					results[i], errs[i] = Source(filename, `(def only (exec "date"))`)
+					results[i], errs[i] = Source(filename, `(named :only (exec "date"))`)
 				}(i)
 			}
 			wg.Wait()
@@ -782,7 +786,7 @@ func TestRunValidation(t *testing.T) {
 
 func TestImportLoadsRelativeFile(t *testing.T) {
 	dir := t.TempDir()
-	writeEnt(t, dir, "lib.ent", `(def lib-node (exec "lib"))`)
+	writeEnt(t, dir, "lib.ent", `(named :lib-node (exec "lib"))`)
 	writeEnt(t, dir, "main.ent", `(with-cleanup (graph (import "lib.ent")) (exec "cleanup"))`)
 
 	g, err := File(filepath.Join(dir, "main.ent"))

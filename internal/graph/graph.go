@@ -5,8 +5,8 @@ package graph
 import (
 	"fmt"
 	"reflect"
-	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/nooga/let-go/pkg/vm"
 )
@@ -31,11 +31,84 @@ type Node struct {
 // Graph is an ordered list of nodes. The first node has no predecessor; each
 // later node implicitly depends on its predecessor by position.
 type Graph struct {
+	name  string
 	nodes []*Node
 }
 
 // New returns an empty graph.
 func New() *Graph { return &Graph{} }
+
+// Name returns the graph's optional display label (for example the source
+// file's base name set by internal/load). It is empty for anonymous inline
+// graphs.
+func (g *Graph) Name() string { return g.name }
+
+// SetName stores an optional display label for the graph. It never validates:
+// the label is for reporting and error messages only.
+func (g *Graph) SetName(name string) { g.name = name }
+
+// ValidNodeName reports whether name is a valid unqualified node name: it must
+// be non-empty, must not start with ':', must not contain '/', and must not
+// contain whitespace. The same contract is enforced whether a name is supplied
+// as a string or a keyword, so vm.Keyword(name) is always a valid simple
+// keyword.
+func ValidNodeName(name string) bool {
+	if name == "" || strings.HasPrefix(name, ":") || strings.Contains(name, "/") {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// SetNodeName tags node with name in the graph. It is the single explicit way
+// a node acquires a name. It rejects invalid names, nodes that are not
+// registered in this graph, renaming a node, and duplicate names within the
+// graph.
+func (g *Graph) SetNodeName(node *Node, name string) error {
+	if node == nil {
+		return fmt.Errorf("graph: node is nil")
+	}
+	if !ValidNodeName(name) {
+		return fmt.Errorf("graph: invalid node name %q", name)
+	}
+	registered := false
+	for _, n := range g.nodes {
+		if n == node {
+			registered = true
+			break
+		}
+	}
+	if !registered {
+		return fmt.Errorf("graph: node is not in the active graph")
+	}
+	if node.Name != "" && node.Name != name {
+		return fmt.Errorf("node %d is already named %q, cannot rename to %q", node.ID, node.Name, name)
+	}
+	for _, n := range g.nodes {
+		if n != node && n.Name == name {
+			return fmt.Errorf("duplicate node name %q in graph", name)
+		}
+	}
+	node.Name = name
+	return nil
+}
+
+// NamedNodes returns a shallow snapshot map of the graph's direct nodes that
+// have a name, keyed by node name. It deliberately does not recurse into the
+// sub-graphs of nested with-cleanup or parallel nodes.
+func (g *Graph) NamedNodes() map[string]*Node {
+	out := make(map[string]*Node)
+	for _, n := range g.nodes {
+		if n.Name != "" {
+			out[n.Name] = n
+		}
+	}
+	return out
+}
 
 // NewNode constructs an unregistered draft node. Its ID is 0 until it is
 // appended to a graph. NewNode is the constructor defnode's make-node* uses; it
@@ -107,33 +180,6 @@ func (g *Graph) Nodes() []*Node { return g.nodes }
 
 // Len returns the number of nodes.
 func (g *Graph) Len() int { return len(g.nodes) }
-
-// AssignNames assigns final namespace-var names to nodes.
-//
-// bindings maps a .ent namespace's unqualified var name to the node its final
-// root value refers to. A node bound to more than one name is a deterministic
-// graph-construction error. Because only final roots are inspected, a name
-// rebound from one node to another during evaluation simply appears once,
-// bound to its final node.
-func (g *Graph) AssignNames(bindings map[string]*Node) error {
-	names := make(map[*Node][]string, len(bindings))
-	for name, node := range bindings {
-		names[node] = append(names[node], name)
-	}
-	// Inspect nodes in ID order so the reported error is deterministic.
-	for _, node := range g.nodes {
-		nodeNames := names[node]
-		if len(nodeNames) > 1 {
-			sort.Strings(nodeNames)
-			return fmt.Errorf("node %d is bound to multiple names: %s",
-				node.ID, strings.Join(nodeNames, ", "))
-		}
-		if len(nodeNames) == 1 {
-			node.Name = nodeNames[0]
-		}
-	}
-	return nil
-}
 
 // WrapNode returns the opaque ent.node let-go value wrapping n. A nil node
 // wraps as vm.NIL so a Go nil never crosses the VM boundary.

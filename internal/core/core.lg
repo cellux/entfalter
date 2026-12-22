@@ -151,6 +151,21 @@
 (defn resolve-node [ctx node]
   (resolve-node* ctx node))
 
+;; named is the single explicit way to name a node in the active graph. It
+;; accepts a simple (unqualified) keyword or a valid unqualified string and
+;; returns the node unchanged.
+(defn named [key node]
+  (let [n (cond
+            (keyword? key) (if (namespace key)
+                              (throw (ex-info (str "named: " key " must be an unqualified keyword") {}))
+                              (name key))
+            (string? key) key
+            :else (throw (ex-info (str "named: key is " (ent-type-name key)
+                                       ", want an unqualified keyword or string")
+                                  {})))]
+    (name-node* n node)
+    node))
+
 (defmethod run-node :default [ctx node]
   (let [op (node-op* node)
         run-fn (lookup-node-run* op)]
@@ -183,6 +198,16 @@
 
 (defmacro with-cleanup [body cleanup]
   `((var ent.core/with-cleanup*) (graph ~body) (graph ~cleanup)))
+
+;; parallel builds a general-purpose node whose branches are executed
+;; concurrently at run time. Each branch is thunked inside parallel-branch* so
+;; its nodes are captured in an isolated sub-graph; the branch group is then
+;; flattened and committed by parallel-node*.
+(defmacro parallel [& branches]
+  (when (empty? branches)
+    (throw (ex-info "parallel: requires at least one branch" {})))
+  `((var ent.core/parallel-node*)
+    [~@(map (fn [b] `((var ent.core/parallel-branch*) (fn [] ~b))) branches)]))
 
 (defn run [targets sub-graph]
   (let [targets (if (node?* targets)
@@ -221,3 +246,10 @@
     (when-not (= 2 (count args))
       (throw (ex-info (str "run: expected 2 arguments, got " (count args)) {})))
     (run-targets* ctx node (nth args 0) (nth args 1))))
+
+(defmethod run-node #'parallel [ctx node]
+  (let [args (node-args* node)]
+    (when-not (= 1 (count args))
+      (throw (ex-info (str "parallel: expected 1 argument, got " (count args)) {})))
+    (let [res (run-parallel* ctx node (nth args 0))]
+      (assoc node :result res))))

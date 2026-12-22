@@ -94,9 +94,9 @@ func File(path string) (*graph.Graph, error) {
 }
 
 // Source evaluates let-go source in the script namespace derived from filename
-// and returns the constructed graph. Each valid (exec ...) call appends one
-// node in evaluation order; afterwards the file namespace's final non-private
-// vars are inspected to name nodes.
+// and returns the constructed graph. Nodes are appended in evaluation order.
+// Only (named key node) assigns a node name. Ordinary def bindings have no
+// effect on graph names.
 func Source(filename, src string) (*graph.Graph, error) {
 	loadMu.Lock()
 	defer loadMu.Unlock()
@@ -143,6 +143,7 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 	}
 
 	g = graph.New()
+	g.SetName(filepath.Base(filename))
 
 	// A fresh script namespace per load. The built-in ent.core surface is
 	// referred in (its ^:private add-node* stays hidden) and the excluded core
@@ -217,22 +218,6 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 	}
 	if runErr != nil {
 		return nil, runErr
-	}
-
-	// Name nodes from the namespace's final vars. Lexical bindings never
-	// intern a var, and redefinitions leave only the final root, so this
-	// naturally implements final-binding-wins.
-	bindings := make(map[string]*graph.Node)
-	for sym, v := range ns.AllVars() {
-		if v.IsPrivate() || !v.IsBound() {
-			continue
-		}
-		if node, ok := graph.UnwrapNode(v.Root()); ok {
-			bindings[string(sym)] = node
-		}
-	}
-	if err := g.AssignNames(bindings); err != nil {
-		return nil, err
 	}
 	return g, nil
 }

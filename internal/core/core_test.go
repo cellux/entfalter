@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/nooga/let-go/pkg/compiler"
 	"github.com/nooga/let-go/pkg/rt"
 	"github.com/nooga/let-go/pkg/vm"
 
@@ -61,6 +64,12 @@ type fakeContext struct {
 
 	// subErrFor, when set, overrides runSubErr per sub-graph.
 	subErrFor func(g *graph.Graph) error
+
+	// parallel recording.
+	parallelNode     *graph.Node
+	parallelBranches []*graph.Graph
+	parallelErr      error
+	parallelOutcomes []BranchOutcome
 }
 
 type reportCall struct {
@@ -124,6 +133,26 @@ func (c *fakeContext) RunOnTarget(node *graph.Node, target Target, subGraph *gra
 	return c.runOnErr
 }
 
+func (c *fakeContext) RunParallel(node *graph.Node, branches []*graph.Graph) ([]BranchOutcome, error) {
+	c.parallelNode = node
+	c.parallelBranches = branches
+	if c.parallelErr != nil {
+		return c.parallelOutcomes, c.parallelErr
+	}
+	if c.parallelOutcomes != nil {
+		return c.parallelOutcomes, nil
+	}
+	outcomes := make([]BranchOutcome, len(branches))
+	for i, b := range branches {
+		name := b.Name()
+		if name == "" {
+			name = fmt.Sprintf("branch-%d", i)
+		}
+		outcomes[i] = BranchOutcome{Index: i, Name: name, Status: "ok"}
+	}
+	return outcomes, nil
+}
+
 func TestCoreInitializesEagerly(t *testing.T) {
 	if err := InitErr(); err != nil {
 		t.Fatalf("InitErr() = %v, want nil", err)
@@ -151,7 +180,7 @@ func TestExecVarIdentity(t *testing.T) {
 
 func TestPublicAndPrivateVars(t *testing.T) {
 	pub := Namespace().PublicVars()
-	want := []string{"exec", "graph", "import", "with-cleanup", "run", "qemu-vm", "defnode", "py-rpc", "resolve-node"}
+	want := []string{"exec", "graph", "import", "with-cleanup", "run", "qemu-vm", "defnode", "py-rpc", "resolve-node", "named", "parallel"}
 	if len(pub) != len(want) {
 		t.Fatalf("ent.core has %d public vars (%v), want %v", len(pub), keys(pub), want)
 	}
@@ -167,7 +196,7 @@ func TestPublicAndPrivateVars(t *testing.T) {
 		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
 		"graph?*", "node?*", "run-node",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
-		"resolve-node*",
+		"resolve-node*", "name-node*", "parallel-branch*", "parallel-node*", "run-parallel*",
 	}
 	for _, name := range priv {
 		v := Namespace().LookupLocal(vm.Symbol(name))
@@ -699,18 +728,20 @@ func TestRunWithCleanupDualFailureRules(t *testing.T) {
 	plain := errors.New("plain")
 
 	cases := []struct {
-		name       string
-		bodyErr    error
-		cleanupErr error
-		wantNil    bool
-		wantIs     error
-		wantMsg    string
+		name             string
+		bodyErr          error
+		cleanupErr       error
+		wantNil          bool
+		wantIs           error
+		wantMsg          string
+		forbidNodeFailed bool
 	}{
 		{name: "both nil", wantNil: true},
 		{name: "body only", bodyErr: plain, wantIs: plain},
 		{name: "cleanup only", cleanupErr: plain, wantIs: plain},
 		{name: "both node failures", bodyErr: ErrNodeFailed, cleanupErr: ErrNodeFailed, wantIs: ErrNodeFailed},
-		{name: "body node failure cleanup plain", bodyErr: ErrNodeFailed, cleanupErr: plain, wantMsg: "cleanup failed after node failure"},
+		{name: "body node failure cleanup plain", bodyErr: ErrNodeFailed, cleanupErr: plain, wantMsg: "cleanup failed after node failure", forbidNodeFailed: true},
+		{name: "body plain cleanup node failure", bodyErr: plain, cleanupErr: ErrNodeFailed, wantIs: plain, wantMsg: "cleanup also failed", forbidNodeFailed: true},
 		{name: "both plain", bodyErr: plain, cleanupErr: errors.New("other"), wantMsg: "cleanup failed"},
 	}
 	for _, tc := range cases {
@@ -736,7 +767,7 @@ func TestRunWithCleanupDualFailureRules(t *testing.T) {
 			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
 				t.Fatalf("err = %v, want it to wrap %v", err, tc.wantIs)
 			}
-			if tc.name == "body node failure cleanup plain" && errors.Is(err, ErrNodeFailed) {
+			if tc.forbidNodeFailed && errors.Is(err, ErrNodeFailed) {
 				t.Fatalf("err = %v, must not be ErrNodeFailed", err)
 			}
 			if tc.wantMsg != "" && !strings.Contains(err.Error(), tc.wantMsg) {
@@ -878,11 +909,12 @@ func TestGraphAndNodePredicates(t *testing.T) {
 func TestMarkingContextMarksEveryMethod(t *testing.T) {
 	sentinel := errors.New("marked")
 	inner := &fakeContext{
-		err:       sentinel,
-		ensureErr: sentinel,
-		reportErr: sentinel,
-		runSubErr: sentinel,
-		runOnErr:  sentinel,
+		err:         sentinel,
+		ensureErr:   sentinel,
+		reportErr:   sentinel,
+		runSubErr:   sentinel,
+		runOnErr:    sentinel,
+		parallelErr: sentinel,
 	}
 	ctx, ok := UnwrapContext(wrapContext(inner))
 	if !ok {
@@ -904,6 +936,9 @@ func TestMarkingContextMarksEveryMethod(t *testing.T) {
 	}
 	if err := ctx.RunOnTarget(node, Target{}, graph.New()); !errors.Is(err, sentinel) {
 		t.Errorf("RunOnTarget err = %v", err)
+	}
+	if _, err := ctx.RunParallel(node, []*graph.Graph{graph.New()}); !errors.Is(err, sentinel) {
+		t.Errorf("RunParallel err = %v", err)
 	}
 
 	// SetNodeData/LookupNodeData return no error; the wrapper must forward both
@@ -1029,6 +1064,373 @@ func valueToGo(v vm.Value) any {
 		return nil
 	}
 	return fmt.Sprintf("%v", v)
+}
+
+// --- named and parallel ---
+
+// compileLoad compiles and evaluates src in a fresh coretest.* namespace inside
+// an active load context, returning the constructed graph. It mirrors how a
+// real .ent file reaches ent.core without depending on internal/load.
+func compileLoad(nsName, src string) (*graph.Graph, error) {
+	if err := InitErr(); err != nil {
+		return nil, err
+	}
+	g := graph.New()
+	ns := rt.NS(nsName)
+	defer rt.RemoveNS(nsName)
+	ns.Refer(Namespace(), "", true)
+	if pygenNS := pygen.Namespace(); pygenNS != nil {
+		ns.Alias(vm.Symbol("py"), pygenNS)
+	}
+	prev := rt.CurrentNS.Deref()
+	rt.CurrentNS.SetRoot(ns)
+	defer rt.CurrentNS.SetRoot(prev)
+	err := WithLoadContext(g, "", nil, func() error {
+		c := compiler.NewCompiler(vm.NewConsts(), ns)
+		c.SetSource(nsName)
+		_, _, cerr := c.CompileMultiple(strings.NewReader(src))
+		return cerr
+	})
+	return g, err
+}
+
+func mustCompileLoad(t *testing.T, nsName, src string) *graph.Graph {
+	t.Helper()
+	g, err := compileLoad(nsName, src)
+	if err != nil {
+		t.Fatalf("compileLoad(%q): %v", src, err)
+	}
+	return g
+}
+
+func TestNameNodePrim(t *testing.T) {
+	g := graph.New()
+	x := g.Add(ExecVar(), vm.String("x"))
+	foreign := graph.New().Add(ExecVar(), vm.String("f"))
+
+	// No load active.
+	if _, err := primFn(t, "name-node*").Invoke([]vm.Value{vm.String("a"), graph.WrapNode(x)}); err == nil {
+		t.Fatal("name-node* succeeded outside a load")
+	}
+
+	err := WithActiveGraph(g, func() error {
+		v, err := primFn(t, "name-node*").Invoke([]vm.Value{vm.String("first"), graph.WrapNode(x)})
+		if err != nil {
+			return err
+		}
+		// The node value is returned unchanged (same canonical node).
+		got, ok := graph.UnwrapNode(v)
+		if !ok || got != x {
+			return fmt.Errorf("name-node* returned %v, want the canonical node", v)
+		}
+		if _, err := primFn(t, "name-node*").Invoke([]vm.Value{vm.String("b"), graph.WrapNode(foreign)}); err == nil {
+			t.Error("name-node* accepted a node from another graph")
+		}
+		if _, err := primFn(t, "name-node*").Invoke([]vm.Value{vm.String("second"), graph.WrapNode(x)}); err == nil {
+			t.Error("name-node* renamed an already-named node")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x.Name != "first" {
+		t.Fatalf("x.Name = %q, want first", x.Name)
+	}
+
+	for name, args := range map[string][]vm.Value{
+		"no args":    nil,
+		"one arg":    {vm.String("a")},
+		"empty name": {vm.String(""), graph.WrapNode(x)},
+		"non-string": {vm.MakeInt(1), graph.WrapNode(x)},
+		"non-node":   {vm.String("a"), vm.String("x")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := primFn(t, "name-node*").Invoke(args); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestParallelMacroInlineBranches(t *testing.T) {
+	g := mustCompileLoad(t, "coretest.par-inline", `(parallel (named :a (exec "one")) (named :b (exec "two")))`)
+	if g.Len() != 1 {
+		t.Fatalf("outer graph has %d nodes, want 1", g.Len())
+	}
+	p := g.Nodes()[0]
+	if p.Op.VarName() != "parallel" {
+		t.Fatalf("op = %s, want parallel", p.Op.VarName())
+	}
+	if len(p.Args) != 1 {
+		t.Fatalf("args = %d, want 1", len(p.Args))
+	}
+	vec, ok := p.Args[0].(vm.ArrayVector)
+	if !ok || len(vec) != 2 {
+		t.Fatalf("args[0] = %#v, want a two-branch vector", p.Args[0])
+	}
+	wantNames := []string{"a", "b"}
+	for i, e := range vec {
+		b, ok := graph.UnwrapGraph(e)
+		if !ok || b.Len() != 1 {
+			t.Fatalf("branch %d = %v (ok=%v), want a one-node graph", i, b, ok)
+		}
+		if b.Nodes()[0].Name != wantNames[i] {
+			t.Fatalf("branch %d node name = %q, want %q", i, b.Nodes()[0].Name, wantNames[i])
+		}
+	}
+	m, ok := p.Data.ValueAt(vm.Keyword("nodes")).(*vm.PersistentMap)
+	if !ok {
+		t.Fatalf(":nodes = %T, want a map", p.Data.ValueAt(vm.Keyword("nodes")))
+	}
+	for _, name := range wantNames {
+		node, ok := graph.UnwrapNode(m.ValueAt(vm.Keyword(name)))
+		if !ok || node.Name != name {
+			t.Fatalf(":nodes[%s] = %v (ok=%v)", name, node, ok)
+		}
+	}
+}
+
+func TestParallelMacroCollectionOfGraphs(t *testing.T) {
+	g := mustCompileLoad(t, "coretest.par-vec", `
+(def a (graph (named :a (exec "one"))))
+(def b (graph (named :b (exec "two"))))
+(parallel [a b])
+`)
+	if g.Len() != 1 {
+		t.Fatalf("outer graph has %d nodes, want 1", g.Len())
+	}
+	vec, ok := g.Nodes()[0].Args[0].(vm.ArrayVector)
+	if !ok || len(vec) != 2 {
+		t.Fatalf("branches = %#v, want 2", g.Nodes()[0].Args[0])
+	}
+}
+
+func TestParallelLoadValidation(t *testing.T) {
+	cases := map[string]string{
+		"zero branches":    `(parallel)`,
+		"non-graph branch": `(parallel 5)`,
+		"empty collection": `(parallel [])`,
+		"duplicate names":  `(parallel (named :a (exec "x")) (named :a (exec "y")))`,
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			g, err := compileLoad("coretest.par-bad", src)
+			if err == nil {
+				t.Fatalf("compileLoad(%q) succeeded, want an error", src)
+			}
+			if g != nil && g.Len() != 0 {
+				t.Fatalf("failed load left %d nodes", g.Len())
+			}
+		})
+	}
+}
+
+func TestParallelLazyNodesNeedRealization(t *testing.T) {
+	g, err := compileLoad("coretest.lazy", `(parallel (map exec ["a" "b"]))`)
+	if err == nil || !strings.Contains(err.Error(), "(graph (doall (map exec") {
+		t.Fatalf("want actionable lazy sequence error, got %v", err)
+	}
+	if g.Len() != 0 {
+		t.Fatalf("failed branch leaked %d nodes", g.Len())
+	}
+
+	g = mustCompileLoad(t, "coretest.realized", `(parallel (graph (doall (map exec ["a" "b"]))))`)
+	branches := g.Nodes()[0].Args[0].(vm.ArrayVector)
+	branch, ok := graph.UnwrapGraph(branches[0])
+	if len(branches) != 1 || !ok || branch.Len() != 2 {
+		t.Fatalf("expected one branch with both commands, got %v", branches)
+	}
+}
+
+func TestRunNodeLazyCallbacksSeeDynamicBindings(t *testing.T) {
+	g := mustCompileLoad(t, "coretest.lazy-bindings", `
+(def ^:dynamic *slot* 42)
+(defn read-value [_] *slot*)
+(defnode read-slot [from-load]
+  (run [ctx node]
+    (let [pending (map read-value [0])]
+      (binding [*slot* 7]
+        (assoc node :result
+          [(first from-load)
+           (first pending)
+           (first (map read-value [0]))
+           (first (map #'read-value [0]))
+           (first (map (fn [x y] *slot*) [0] [0]))
+           (first (filter #(= % *slot*) [7]))
+           (force (delay *slot*))
+           (first (sequence (map read-value) [0]))])))))
+(read-slot (map read-value [0]))`)
+	ctx := &fakeContext{}
+	n := g.Nodes()[0]
+	if err := RunNode(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := ctx.LookupNodeData(n)
+	got, err := seqValues(data.ValueAt(vm.Keyword("result")))
+	if err != nil || len(got) != 8 {
+		t.Fatalf("unexpected callback results %v: %v", got, err)
+	}
+	for _, v := range got {
+		if v != vm.MakeInt(7) {
+			t.Fatalf("callback values = %v, want every callback to observe the binding 7", got)
+		}
+	}
+}
+
+func TestRunNodeParallelAttachesResult(t *testing.T) {
+	g := mustCompileLoad(t, "coretest.par-run", `(parallel (named :a (exec "x")) (named :b (exec "y")))`)
+	p := g.Nodes()[0]
+	ctx := &fakeContext{}
+	if err := RunNode(ctx, p); err != nil {
+		t.Fatalf("RunNode: %v", err)
+	}
+	if ctx.parallelNode != p || len(ctx.parallelBranches) != 2 {
+		t.Fatalf("RunParallel saw node=%v branches=%d", ctx.parallelNode, len(ctx.parallelBranches))
+	}
+	resolved := resolveNodePrim(t, ctx, p)
+	res, ok := resolved.(vm.Lookup).ValueAt(vm.Keyword("result")).(*vm.PersistentMap)
+	if !ok {
+		t.Fatalf(":result = %v, want a map", resolved.(vm.Lookup).ValueAt(vm.Keyword("result")))
+	}
+	if got := res.ValueAt(vm.String("status")); got != vm.MakeInt(0) {
+		t.Fatalf(":result status = %v, want 0", got)
+	}
+	brs, ok := res.ValueAt(vm.String("branches")).(vm.ArrayVector)
+	if !ok || len(brs) != 2 {
+		t.Fatalf(":result branches = %#v, want 2", res.ValueAt(vm.String("branches")))
+	}
+}
+
+// rendezvous releases every participant only once all have arrived.
+type rendezvous struct {
+	remaining int32
+	ch        chan struct{}
+}
+
+func newRendezvous(n int32) *rendezvous {
+	return &rendezvous{remaining: n, ch: make(chan struct{})}
+}
+
+func (r *rendezvous) arrive() {
+	if atomic.AddInt32(&r.remaining, -1) == 0 {
+		close(r.ch)
+	}
+	<-r.ch
+}
+
+// TestRunNodeIsolatesDynamicBindings proves concurrent RunNode calls each get a
+// per-goroutine dynamic-binding stack: both nodes push *slot* before either
+// reads it, so a shared global stack would make both read the same value.
+func TestRunNodeIsolatesDynamicBindings(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		checkConcurrentBindings(t, `(read-slot v)`, "1", "2")
+	})
+	t.Run("lazy map", func(t *testing.T) {
+		checkConcurrentBindings(t, `(first (map read-slot [v]))`, "1", "2")
+	})
+	t.Run("lazy argument", func(t *testing.T) {
+		checkConcurrentBindings(t, `(first v)`, "(map read-slot [1])", "(map read-slot [2])")
+	})
+}
+
+func checkConcurrentBindings(t *testing.T, expr, first, second string) {
+	t.Helper()
+	if err := InitErr(); err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New()
+	nsName := "coretest.bindings"
+	ns := rt.NS(nsName)
+	defer rt.RemoveNS(nsName)
+	ns.Refer(Namespace(), "", true)
+
+	r := newRendezvous(2)
+	var usedRoot atomic.Bool
+	prim := vm.NewCtxNativeFn("wait-here", func(ec *vm.ExecContext, _ []vm.Value) (vm.Value, error) {
+		if ec == vm.RootExecContext {
+			usedRoot.Store(true)
+		}
+		r.arrive()
+		return vm.NIL, nil
+	})
+	ns.Def("wait-here", prim)
+
+	prev := rt.CurrentNS.Deref()
+	rt.CurrentNS.SetRoot(ns)
+	defer rt.CurrentNS.SetRoot(prev)
+
+	src := `
+(def ^:dynamic *slot* nil)
+(defn read-slot [v]
+  (binding [*slot* v]
+    (wait-here)
+    *slot*))
+(defnode binder [v]
+  (run [ctx node]
+    (assoc node :result ` + expr + `)))
+(binder ` + first + `)
+(binder ` + second + `)
+`
+	err := WithLoadContext(g, "", nil, func() error {
+		c := compiler.NewCompiler(vm.NewConsts(), ns)
+		c.SetSource(nsName)
+		_, _, cerr := c.CompileMultiple(strings.NewReader(src))
+		return cerr
+	})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if g.Len() != 2 {
+		t.Fatalf("graph has %d nodes, want 2", g.Len())
+	}
+
+	nodes := g.Nodes()
+	errs := make([]error, len(nodes))
+	results := make([]vm.Value, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Add(1)
+		go func(i int, n *graph.Node) {
+			defer wg.Done()
+			ctx := &fakeContext{}
+			if err := RunNode(ctx, n); err != nil {
+				errs[i] = err
+				return
+			}
+			data, _ := ctx.LookupNodeData(n)
+			results[i] = data.ValueAt(vm.Keyword("result"))
+		}(i, n)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("node %d: %v", i, err)
+		}
+	}
+	if results[0] != vm.MakeInt(1) || results[1] != vm.MakeInt(2) {
+		t.Fatalf("binding results = [%v %v], want [1 2] (dynamic bindings leaked across goroutines)", results[0], results[1])
+	}
+	if usedRoot.Load() {
+		t.Fatal("RunNode invoked the method on the shared RootExecContext; concurrent branches are not isolated")
+	}
+}
+
+func TestResolveNodeReadsParallelNamedChild(t *testing.T) {
+	g := mustCompileLoad(t, "coretest.par-resolve", `(parallel (named :a (exec "x")))`)
+	p := g.Nodes()[0]
+	m := p.Data.ValueAt(vm.Keyword("nodes")).(*vm.PersistentMap)
+	child, ok := graph.UnwrapNode(m.ValueAt(vm.Keyword("a")))
+	if !ok {
+		t.Fatal(":nodes[:a] is not a node")
+	}
+	ctx := &fakeContext{}
+	stored := vm.NewPersistentMap([]vm.Value{vm.Keyword("result"), vm.String("ok")})
+	ctx.SetNodeData(child, stored)
+	resolved := resolveNodePrim(t, ctx, child)
+	if got := resolved.(vm.Lookup).ValueAt(vm.Keyword("result")); got != vm.String("ok") {
+		t.Fatalf("resolve-node child :result = %v, want ok", got)
+	}
 }
 
 func TestQemuVMDefmethodInstallsOperatorAndRegistersTarget(t *testing.T) {

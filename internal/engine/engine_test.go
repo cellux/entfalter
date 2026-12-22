@@ -7,7 +7,9 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nooga/let-go/pkg/vm"
 
@@ -889,6 +891,386 @@ func TestExecuteWithCleanupSharesNodeState(t *testing.T) {
 	}
 	if got.ValueAt(vm.Keyword("fact")) != vm.Value(vm.String("shared")) {
 		t.Fatalf("cleanup read fact = %v, want shared", got.ValueAt(vm.Keyword("fact")))
+	}
+}
+
+// --- parallel ---
+
+// opBranch returns a one-node graph whose node runs op.
+func opBranch(op *vm.Var) *graph.Graph {
+	g := graph.New()
+	g.Add(op)
+	return g
+}
+
+// TestRunParallelRunsBranchesConcurrently proves branches genuinely overlap: if
+// RunParallel were sequential, the second branch could never start while the
+// first is blocked, and the test times out.
+func TestRunParallelRunsBranchesConcurrently(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	op, cleanup := nativeOp(t, func(core.ExecContext, *graph.Node) (vm.Value, error) {
+		started <- struct{}{}
+		<-release
+		return nil, nil
+	})
+	defer cleanup()
+
+	ctx := newExecContext(nil, nil, NewJSONLReporter(io.Discard))
+	reportNode := graph.New().Add(op)
+	done := make(chan error, 1)
+	go func() {
+		_, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(op), opBranch(op)})
+		done <- err
+	}()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("only %d branch(es) started; RunParallel is not concurrent", i)
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("RunParallel: %v", err)
+	}
+}
+
+// TestRunParallelWaitsForAllBranches proves a failing branch does not abort a
+// still-running sibling (which would skip a sibling VM's cleanup).
+func TestRunParallelWaitsForAllBranches(t *testing.T) {
+	siblingStarted := make(chan struct{})
+	release := make(chan struct{})
+	var siblingDone atomic.Bool
+	failOp, unregFail := nativeOp(t, func(core.ExecContext, *graph.Node) (vm.Value, error) {
+		return nil, errors.New("boom")
+	})
+	defer unregFail()
+	waitOp, unregWait := nativeOp(t, func(core.ExecContext, *graph.Node) (vm.Value, error) {
+		close(siblingStarted)
+		<-release
+		siblingDone.Store(true)
+		return nil, nil
+	})
+	defer unregWait()
+
+	ctx := newExecContext(nil, nil, NewJSONLReporter(io.Discard))
+	reportNode := graph.New().Add(failOp)
+	done := make(chan error, 1)
+	go func() {
+		_, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(failOp), opBranch(waitOp)})
+		done <- err
+	}()
+
+	select {
+	case <-siblingStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sibling branch never started")
+	}
+	// The failing branch has finished, but RunParallel must still be blocked on
+	// its sibling rather than returning early.
+	select {
+	case err := <-done:
+		t.Fatalf("RunParallel returned while a sibling was still running: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	err := <-done
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("err = %v, want the branch failure", err)
+	}
+	if !siblingDone.Load() {
+		t.Fatal("sibling branch was aborted before it could finish")
+	}
+}
+
+// rpcFailOp returns a node op that performs one RPC, which a failing fake
+// session turns into core.ErrNodeFailed.
+func rpcFailOp(t *testing.T) (*vm.Var, func()) {
+	t.Helper()
+	return nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		_, err := ctx.RPC(node, "wire", nil)
+		return vm.NIL, err
+	})
+}
+
+// failLine is a node response with a nonzero status.
+func failLine() string {
+	return jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":1}}`)
+}
+
+func TestRunParallelAllNodeFailuresReturnSentinel(t *testing.T) {
+	op, cleanup := rpcFailOp(t)
+	defer cleanup()
+	open := func() (Session, error) {
+		return &fakeSession{lines: []string{failLine()}}, nil
+	}
+	ctx := newExecContext(open, nil, NewJSONLReporter(io.Discard))
+	reportNode := graph.New().Add(op)
+	_, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(op), opBranch(op)})
+	if err != core.ErrNodeFailed {
+		t.Fatalf("err = %v, want the exact ErrNodeFailed sentinel", err)
+	}
+}
+
+func TestRunParallelMixedFailureJoinsNonNodeErrors(t *testing.T) {
+	failOp, unregFail := rpcFailOp(t)
+	defer unregFail()
+	plainOp, unregPlain := nativeOp(t, func(core.ExecContext, *graph.Node) (vm.Value, error) {
+		return nil, errors.New("boom")
+	})
+	defer unregPlain()
+
+	open := func() (Session, error) {
+		return &fakeSession{lines: []string{failLine()}}, nil
+	}
+	ctx := newExecContext(open, nil, NewJSONLReporter(io.Discard))
+	reportNode := graph.New().Add(failOp)
+	_, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(failOp), opBranch(plainOp)})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if errors.Is(err, core.ErrNodeFailed) {
+		t.Fatalf("err = %v, must not expose ErrNodeFailed in the unwrap chain", err)
+	}
+	if !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "parallel branch") {
+		t.Fatalf("err = %v, want the plain branch error attributed to its name", err)
+	}
+}
+
+func TestRunParallelOpensIsolatedSessions(t *testing.T) {
+	op, cleanup := rpcFailOp(t)
+	defer cleanup()
+	var opens int32
+	var mu sync.Mutex
+	var sessions []*fakeSession
+	open := func() (Session, error) {
+		atomic.AddInt32(&opens, 1)
+		s := &fakeSession{lines: []string{failLine()}}
+		mu.Lock()
+		sessions = append(sessions, s)
+		mu.Unlock()
+		return s, nil
+	}
+	ctx := newExecContext(open, nil, NewJSONLReporter(io.Discard))
+	reportNode := graph.New().Add(op)
+	_, _ = ctx.RunParallel(reportNode, []*graph.Graph{opBranch(op), opBranch(op)})
+	if opens != 2 {
+		t.Fatalf("opened %d sessions, want one per branch", opens)
+	}
+	for i, s := range sessions {
+		if len(s.sent) != 1 {
+			t.Fatalf("session %d sent %d requests, want 1", i, len(s.sent))
+		}
+	}
+}
+
+func TestRunParallelMergesBranchState(t *testing.T) {
+	var nodeA, nodeB *graph.Node
+	writer, cleanup := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		ctx.SetNodeData(node, vm.NewPersistentMap([]vm.Value{vm.Keyword("id"), vm.MakeInt(node.ID)}))
+		ctx.RegisterTarget(node, core.Target{Host: fmt.Sprintf("h%d", node.ID), Port: 22, User: "ent", IdentityFile: "/k"})
+		return nil, nil
+	})
+	defer cleanup()
+
+	branchA := graph.New()
+	nodeA = branchA.Add(writer)
+	branchB := graph.New()
+	nodeB = branchB.Add(writer)
+
+	ctx := newExecContext(nil, nil, NewJSONLReporter(io.Discard))
+	reportNode := graph.New().Add(writer)
+	if _, err := ctx.RunParallel(reportNode, []*graph.Graph{branchA, branchB}); err != nil {
+		t.Fatalf("RunParallel: %v", err)
+	}
+	if data, ok := ctx.LookupNodeData(nodeA); !ok || data.ValueAt(vm.Keyword("id")) != vm.MakeInt(1) {
+		t.Fatalf("nodeA data = %v (ok=%v), want id 1", data, ok)
+	}
+	if data, ok := ctx.LookupNodeData(nodeB); !ok || data.ValueAt(vm.Keyword("id")) != vm.MakeInt(1) {
+		t.Fatalf("nodeB data = %v (ok=%v), want id 1", data, ok)
+	}
+	if _, ok := ctx.LookupTarget(nodeA); !ok {
+		t.Fatal("nodeA target was not merged back")
+	}
+	if _, ok := ctx.LookupTarget(nodeB); !ok {
+		t.Fatal("nodeB target was not merged back")
+	}
+}
+
+// TestRunParallelDuplicateGraphStaysIsolated passes the same graph twice and
+// proves the branch-local state is discarded (never nondeterministically
+// clobbered) because two branches wrote the same canonical node.
+func TestRunParallelDuplicateGraphStaysIsolated(t *testing.T) {
+	writer, cleanup := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		ctx.SetNodeData(node, vm.NewPersistentMap([]vm.Value{vm.Keyword("x"), vm.MakeInt(1)}))
+		return nil, nil
+	})
+	defer cleanup()
+
+	branch := graph.New()
+	node := branch.Add(writer)
+	ctx := newExecContext(nil, nil, NewJSONLReporter(io.Discard))
+	reportNode := graph.New().Add(writer)
+	if _, err := ctx.RunParallel(reportNode, []*graph.Graph{branch, branch}); err != nil {
+		t.Fatalf("RunParallel: %v", err)
+	}
+	if _, ok := ctx.LookupNodeData(node); ok {
+		t.Fatal("state written by two branches must not be merged")
+	}
+}
+
+func TestRunParallelInheritsParentState(t *testing.T) {
+	prior := graph.New().Add(coreVar(t, "exec"))
+	stored := vm.NewPersistentMap([]vm.Value{vm.Keyword("fact"), vm.String("prior")})
+
+	var gotTarget bool
+	var gotData *vm.PersistentMap
+	reader, cleanup := nativeOp(t, func(ctx core.ExecContext, _ *graph.Node) (vm.Value, error) {
+		_, gotTarget = ctx.LookupTarget(prior)
+		gotData, _ = ctx.LookupNodeData(prior)
+		return nil, nil
+	})
+	defer cleanup()
+
+	ctx := newExecContext(nil, nil, NewJSONLReporter(io.Discard))
+	ctx.RegisterTarget(prior, core.Target{Host: "prior", Port: 22, User: "ent", IdentityFile: "/k"})
+	ctx.SetNodeData(prior, stored)
+	reportNode := graph.New().Add(reader)
+	if _, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(reader)}); err != nil {
+		t.Fatalf("RunParallel: %v", err)
+	}
+	if !gotTarget {
+		t.Fatal("branch could not see a target registered before parallel")
+	}
+	if gotData != stored {
+		t.Fatalf("branch read node data %v, want the pre-parallel snapshot", gotData)
+	}
+}
+
+func TestRunParallelNilFactoryFailsCleanly(t *testing.T) {
+	op, cleanup := rpcFailOp(t)
+	defer cleanup()
+	ctx := newExecContext(nil, nil, NewJSONLReporter(io.Discard))
+	reportNode := graph.New().Add(op)
+	_, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(op)})
+	if err == nil || !strings.Contains(err.Error(), "no session factory") {
+		t.Fatalf("err = %v, want a clean no-session-factory error", err)
+	}
+	if errors.Is(err, core.ErrNodeFailed) {
+		t.Fatalf("err = %v, must not be ErrNodeFailed", err)
+	}
+}
+
+// TestRunParallelSerializesReporter proves the locking adapter makes a
+// stateful, lock-free custom Reporter race-free under -race and records every
+// branch.
+func TestRunParallelSerializesReporter(t *testing.T) {
+	okLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+	op, cleanup := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		_, err := ctx.RPC(node, "wire", nil)
+		return vm.NIL, err
+	})
+	defer cleanup()
+	open := func() (Session, error) {
+		return &fakeSession{lines: []string{okLine}}, nil
+	}
+	rep := newRecordingReporter()
+	ctx := newExecContext(open, nil, rep)
+	reportNode := graph.New().Add(op)
+	const branches = 8
+	gs := make([]*graph.Graph, branches)
+	for i := range gs {
+		gs[i] = opBranch(op)
+	}
+	if _, err := ctx.RunParallel(reportNode, gs); err != nil {
+		t.Fatalf("RunParallel: %v", err)
+	}
+	if got := len(rep.state.calls); got != branches {
+		t.Fatalf("reporter saw %d node responses, want %d", got, branches)
+	}
+	if got := len(rep.state.results); got != 1 {
+		t.Fatalf("reporter saw %d result records, want 1 parallel summary", got)
+	}
+}
+
+// parallelGraph builds an ent.core/parallel node over the given branch graphs.
+// The :nodes data map is only needed at load time, so tests may omit it.
+func parallelGraph(t *testing.T, branches ...*graph.Graph) *graph.Graph {
+	t.Helper()
+	g := graph.New()
+	args := make([]vm.Value, len(branches))
+	for i, b := range branches {
+		args[i] = graph.WrapGraph(b)
+	}
+	g.Add(coreVar(t, "parallel"), vm.NewArrayVector(args))
+	return g
+}
+
+// TestExecuteRunParallelOpensTargetSessionsPerBranch runs a parallel node inside
+// (run vm (graph (parallel ...))) and proves each branch opens its own target
+// session through the shared RunOnTarget session factory.
+func TestExecuteRunParallelOpensTargetSessionsPerBranch(t *testing.T) {
+	orig := openTargetSession
+	defer func() { openTargetSession = orig }()
+	var opens int32
+	okLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+	openTargetSession = func(core.Target) (Session, error) {
+		atomic.AddInt32(&opens, 1)
+		return &fakeSession{lines: []string{okLine}}, nil
+	}
+
+	rpcOp, cleanupRPC := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		_, err := ctx.RPC(node, "wire", nil)
+		return vm.NIL, err
+	})
+	defer cleanupRPC()
+	regOp, cleanupReg := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		ctx.RegisterTarget(node, core.Target{Host: "h", Port: 22, User: "ent", IdentityFile: "/k"})
+		return nil, nil
+	})
+	defer cleanupReg()
+
+	branchA := graph.New()
+	branchA.Add(rpcOp)
+	branchB := graph.New()
+	branchB.Add(rpcOp)
+
+	g := graph.New()
+	target := g.Add(regOp)
+	g.Add(coreVar(t, "run"), vm.NewArrayVector([]vm.Value{graph.WrapNode(target)}), graph.WrapGraph(parallelGraph(t, branchA, branchB)))
+
+	if err := Execute(&fakeSession{}, g, NewJSONLReporter(io.Discard)); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if got := atomic.LoadInt32(&opens); got != 2 {
+		t.Fatalf("opened %d target sessions, want one per branch", got)
+	}
+}
+
+func TestRunParallelReportsSummary(t *testing.T) {
+	op, cleanup := rpcFailOp(t)
+	defer cleanup()
+	open := func() (Session, error) {
+		return &fakeSession{lines: []string{failLine()}}, nil
+	}
+	rep := newRecordingReporter()
+	ctx := newExecContext(open, nil, rep)
+	reportNode := graph.New().Add(op)
+	if _, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(op)}); err == nil {
+		t.Fatal("expected an error")
+	}
+	if len(rep.state.results) != 1 {
+		t.Fatalf("got %d results, want 1 summary", len(rep.state.results))
+	}
+	summary, ok := rep.state.results[0].result.(map[string]any)
+	if !ok {
+		t.Fatalf("summary = %T, want a map", rep.state.results[0].result)
+	}
+	if summary["status"] != 1 {
+		t.Fatalf("summary status = %v, want 1", summary["status"])
 	}
 }
 

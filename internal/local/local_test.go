@@ -3,7 +3,9 @@ package local
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -225,6 +227,78 @@ func TestUserEntPyNodeOverLocalSession(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"cwd":`) {
 		t.Fatalf("output = %q, want the hoisted os import to have worked", out.String())
+	}
+}
+
+// TestParallelOverLocalSession runs two real python3-backed branches in
+// parallel, then resolves each branch's named child through the post-parallel
+// runtime merge.
+func TestParallelOverLocalSession(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not available")
+	}
+	g, err := load.Source("parallel_user.ent", `
+(py/define (join-op a b)
+  (return {"a" a "b" b}))
+
+(def p
+  (parallel
+    (named :a (exec ["printf" "a"]))
+    (named :b (exec ["printf" "b"]))))
+
+(defnode joiner [a b]
+  (run [ctx node]
+    (let [ra (get (:result (resolve-node ctx a)) "stdout")
+          rb (get (:result (resolve-node ctx b)) "stdout")
+          res (py-rpc ctx node #'join-op ra rb)]
+      (assoc node :result res))))
+
+(joiner (:a (:nodes p)) (:b (:nodes p)))
+`)
+	if err != nil {
+		t.Fatalf("load.Source: %v", err)
+	}
+	var out bytes.Buffer
+	err = engine.Run(func() (engine.Session, error) {
+		return Start(python.Stub())
+	}, g, engine.NewJSONLReporter(&out))
+	if err != nil {
+		t.Fatalf("engine.Run: %v\noutput:\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), `"a":"a"`) || !strings.Contains(out.String(), `"b":"b"`) {
+		t.Fatalf("output = %q, want both branch results joined downstream", out.String())
+	}
+}
+
+// TestParallelImportedGraphsOverLocalSession executes two sibling .ent files in
+// parallel against real python3 processes.
+func TestParallelImportedGraphsOverLocalSession(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not available")
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"a.ent":    `(named :a (exec "printf A"))`,
+		"b.ent":    `(named :b (exec "printf B"))`,
+		"main.ent": `(parallel (import "a.ent") (import "b.ent"))`,
+	}
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g, err := load.File(filepath.Join(dir, "main.ent"))
+	if err != nil {
+		t.Fatalf("load.File: %v", err)
+	}
+	var out bytes.Buffer
+	if err := engine.Run(func() (engine.Session, error) {
+		return Start(python.Stub())
+	}, g, engine.NewJSONLReporter(&out)); err != nil {
+		t.Fatalf("engine.Run: %v\noutput:\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), `"stdout":"A"`) || !strings.Contains(out.String(), `"stdout":"B"`) {
+		t.Fatalf("output = %q, want both imported branches", out.String())
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,10 @@ func init() {
 func initCore() error {
 	prev := rt.CurrentNS.Deref()
 	defer rt.CurrentNS.SetRoot(prev)
+
+	if err := initNodeRuntime(); err != nil {
+		return err
+	}
 
 	ns := rt.NS(NamespaceName)
 	if err := registerPrimitives(ns); err != nil {
@@ -96,6 +101,10 @@ func registerPrimitives(ns *vm.Namespace) error {
 		"lookup-node-run*":  lookupNodeRun,
 		"has-python-op?*":   hasPythonOpPrim,
 		"resolve-node*":     resolveNode,
+		"name-node*":        nameNode,
+		"parallel-branch*":  parallelBranch,
+		"parallel-node*":    parallelNode,
+		"run-parallel*":     runParallel,
 	}
 	for name, fn := range prims {
 		prim, err := vm.NativeFnType.Wrap(fn)
@@ -160,6 +169,7 @@ func WithLoadContext(g *graph.Graph, baseDir string, loader FileLoader, fn func(
 	}
 	graphMu.Lock()
 	defer graphMu.Unlock()
+	defer bindCallbacks(vm.RootExecContext)()
 	prev := activeLoad.Swap(&loadState{graph: g, baseDir: baseDir, loader: loader})
 	defer activeLoad.Store(prev)
 	return fn()
@@ -219,9 +229,17 @@ type Target struct {
 	IdentityFile string
 }
 
+// BranchOutcome summarizes one completed branch of a parallel node.
+type BranchOutcome struct {
+	Index  int
+	Name   string // branch graph's Name() if non-empty, else "branch-<Index>"
+	Status string // "ok" or "failed"
+	Err    error  // nil when Status == "ok"
+}
+
 // ExecContext is the full execution surface available to node operators. It
 // extends RPCContext with per-session operator installation, reporting,
-// sub-graph execution, and target management.
+// sub-graph execution, target management, and parallel branch execution.
 type ExecContext interface {
 	RPCContext
 	EnsurePythonOp(name, source string) error
@@ -233,6 +251,7 @@ type ExecContext interface {
 	SetNodeData(node *graph.Node, data *vm.PersistentMap)
 	LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool)
 	RunOnTarget(targetNode *graph.Node, target Target, subGraph *graph.Graph) error
+	RunParallel(node *graph.Node, branches []*graph.Graph) ([]BranchOutcome, error)
 }
 
 // ErrNodeFailed signals that a failing node response was reported and the run
@@ -275,7 +294,10 @@ func RunNode(ctx ExecContext, node *graph.Node) (err error) {
 	}
 
 	defer vm.RecoverPanic(&err)
-	ret, err := mm.Invoke([]vm.Value{wrapContext(ctx), in})
+	// Invoke under a per-call child ExecContext so concurrent parallel branches
+	// using (binding [...]) each get an isolated dynamic-binding stack rather
+	// than corrupting the shared process-global one.
+	ret, err := invokeNode(mm, []vm.Value{wrapContext(ctx), in})
 	if err != nil {
 		if rpcErr, ok := findRPCError(err); ok {
 			return rpcErr
@@ -634,6 +656,211 @@ func withGraph(vs []vm.Value) (vm.Value, error) {
 	return graph.WrapGraph(sub), nil
 }
 
+// nameNode implements ent.core/name-node*: (name-node* name node). It tags node
+// with name in the active load's graph, rejecting invalid names, nodes outside
+// the active graph, renames, and duplicate names. It returns the node value
+// itself, preserving any data override and canonical identity.
+func nameNode(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 2 {
+		return vm.NIL, fmt.Errorf("name-node*: expected 2 arguments, got %d", len(vs))
+	}
+	name, ok := vs[0].(vm.String)
+	if !ok || name == "" {
+		return vm.NIL, fmt.Errorf("name-node*: first argument is %s, want a non-empty string", argType(vs[0]))
+	}
+	node, ok := graph.UnwrapNode(vs[1])
+	if !ok {
+		return vm.NIL, fmt.Errorf("name-node*: second argument is %s, want an ent.node", argType(vs[1]))
+	}
+	state := activeLoad.Load()
+	if state == nil || state.graph == nil {
+		return vm.NIL, fmt.Errorf("name-node*: no load is active")
+	}
+	if err := state.graph.SetNodeName(node, string(name)); err != nil {
+		return vm.NIL, err
+	}
+	return vs[1], nil
+}
+
+// parallelBranch implements ent.core/parallel-branch*: (parallel-branch* f). It
+// runs the zero-arg thunk f inside a fresh nested graph and returns a vector of
+// one or more ent.graph values. All realization happens inside the nested load
+// context, so a lazy branch can never leak nodes into the enclosing graph.
+func parallelBranch(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 1 {
+		return vm.NIL, fmt.Errorf("parallel-branch*: expected 1 argument, got %d", len(vs))
+	}
+	f, ok := vs[0].(vm.Fn)
+	if !ok {
+		return vm.NIL, fmt.Errorf("parallel-branch*: argument is %s, want a function", argType(vs[0]))
+	}
+	state := activeLoad.Load()
+	if state == nil {
+		return vm.NIL, fmt.Errorf("parallel-branch*: no load is active")
+	}
+	sub := graph.New()
+	var branches []vm.Value
+	err := WithNestedLoadContext(sub, state.baseDir, func() error {
+		result, err := f.Invoke(nil)
+		if err != nil {
+			return err
+		}
+		if sub.Len() > 0 {
+			branches = []vm.Value{graph.WrapGraph(sub)}
+			return nil
+		}
+		if inner, ok := graph.UnwrapGraph(result); ok {
+			branches = []vm.Value{graph.WrapGraph(inner)}
+			return nil
+		}
+		elems, err := seqValues(result)
+		if err != nil {
+			return fmt.Errorf("parallel: branch produced neither nodes nor a graph: %w", err)
+		}
+		if sub.Len() > 0 {
+			return fmt.Errorf("parallel: lazy sequence branch created nodes during realization; force it inside the graph, e.g. (graph (doall (map exec commands)))")
+		}
+		if len(elems) == 0 {
+			return fmt.Errorf("parallel: branch produced an empty collection")
+		}
+		for i, e := range elems {
+			if _, ok := graph.UnwrapGraph(e); !ok {
+				return fmt.Errorf("parallel: branch element %d is %s, want an ent.graph", i, argType(e))
+			}
+		}
+		branches = elems
+		return nil
+	})
+	if err != nil {
+		return vm.NIL, err
+	}
+	return vm.NewArrayVector(branches), nil
+}
+
+// parallelNode implements ent.core/parallel-node*: (parallel-node* branch-groups).
+// It flattens the per-branch vectors of ent.graph values, rejects duplicate
+// node names across branches, and appends one ent.core/parallel node carrying
+// the branch graphs as args and a :nodes map of the branches' named nodes.
+func parallelNode(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 1 {
+		return vm.NIL, fmt.Errorf("parallel-node*: expected 1 argument, got %d", len(vs))
+	}
+	state := activeLoad.Load()
+	if state == nil || state.graph == nil {
+		return vm.NIL, fmt.Errorf("parallel-node*: no load is active")
+	}
+	groups, err := seqValues(vs[0])
+	if err != nil {
+		return vm.NIL, fmt.Errorf("parallel-node*: %w", err)
+	}
+	var branches []*graph.Graph
+	for _, gv := range groups {
+		elems, err := seqValues(gv)
+		if err != nil {
+			return vm.NIL, fmt.Errorf("parallel-node*: branch: %w", err)
+		}
+		for _, e := range elems {
+			b, ok := graph.UnwrapGraph(e)
+			if !ok {
+				return vm.NIL, fmt.Errorf("parallel-node*: branch element is %s, want an ent.graph", argType(e))
+			}
+			branches = append(branches, b)
+		}
+	}
+	if len(branches) == 0 {
+		return vm.NIL, fmt.Errorf("parallel: requires at least one branch")
+	}
+
+	named := vm.EmptyPersistentMap
+	seen := make(map[string]bool)
+	for _, b := range branches {
+		byName := b.NamedNodes()
+		names := make([]string, 0, len(byName))
+		for name := range byName {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if seen[name] {
+				return vm.NIL, fmt.Errorf("parallel: duplicate node name %q across branches", name)
+			}
+			seen[name] = true
+			named = named.Assoc(vm.Keyword(name), graph.WrapNode(byName[name])).(*vm.PersistentMap)
+		}
+	}
+
+	op := coreVar("parallel")
+	if op == nil {
+		return vm.NIL, fmt.Errorf("parallel-node*: ent.core/parallel is not defined")
+	}
+	args := make([]vm.Value, 0, len(branches))
+	for _, b := range branches {
+		args = append(args, graph.WrapGraph(b))
+	}
+	draft := graph.NewNode(op, vm.NewArrayVector(args))
+	data := vm.EmptyPersistentMap.Assoc(vm.Keyword("nodes"), named).(*vm.PersistentMap)
+	registered, err := state.graph.AppendWithData(draft, data)
+	if err != nil {
+		return vm.NIL, err
+	}
+	return graph.WrapNode(registered), nil
+}
+
+// runParallel implements ent.core/run-parallel*: (run-parallel* ctx node
+// branches). It runs every branch graph concurrently through the execution
+// context and returns a decoded result map on success.
+func runParallel(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 3 {
+		return vm.NIL, fmt.Errorf("run-parallel*: expected 3 arguments, got %d", len(vs))
+	}
+	ctx, ok := UnwrapContext(vs[0])
+	if !ok {
+		return vm.NIL, fmt.Errorf("run-parallel*: first argument is %s, want an execution context", argType(vs[0]))
+	}
+	node, ok := graph.UnwrapNode(vs[1])
+	if !ok {
+		return vm.NIL, fmt.Errorf("run-parallel*: second argument is %s, want an ent.node", argType(vs[1]))
+	}
+	elems, err := seqValues(vs[2])
+	if err != nil {
+		return vm.NIL, fmt.Errorf("run-parallel*: branches: %w", err)
+	}
+	branches := make([]*graph.Graph, 0, len(elems))
+	for i, e := range elems {
+		b, ok := graph.UnwrapGraph(e)
+		if !ok {
+			return vm.NIL, fmt.Errorf("run-parallel*: branch %d is %s, want an ent.graph", i, argType(e))
+		}
+		branches = append(branches, b)
+	}
+	outcomes, err := ctx.RunParallel(node, branches)
+	if err != nil {
+		return vm.NIL, err
+	}
+	return parallelResultValue(outcomes), nil
+}
+
+// parallelResultValue renders the branch outcomes as the let-go result map
+// stored on the parallel node's :result.
+func parallelResultValue(outcomes []BranchOutcome) vm.Value {
+	status := 0
+	branches := make([]vm.Value, len(outcomes))
+	for i, o := range outcomes {
+		if o.Status != "ok" {
+			status = 1
+		}
+		branches[i] = vm.NewPersistentMap([]vm.Value{
+			vm.String("index"), vm.MakeInt(o.Index),
+			vm.String("name"), vm.String(o.Name),
+			vm.String("status"), vm.String(o.Status),
+		})
+	}
+	return vm.NewPersistentMap([]vm.Value{
+		vm.String("status"), vm.MakeInt(status),
+		vm.String("branches"), vm.NewArrayVector(branches),
+	})
+}
+
 // importFile implements ent.core/import-file*: (import-file* path). It resolves
 // path relative to the current load's base directory through the loader that
 // internal/load installed, and returns the imported graph.
@@ -844,6 +1071,12 @@ func combineCleanupErrors(bodyErr, cleanupErr error) error {
 		return bodyErr
 	case bodyFailed:
 		return fmt.Errorf("cleanup failed after node failure: %w", cleanupErr)
+	case cleanupFailed:
+		// A real body error followed by an ErrNodeFailed cleanup: keep the body
+		// error (and its errors.Is chain) intact while surfacing the cleanup
+		// failure, and deliberately do NOT expose ErrNodeFailed in the chain so
+		// main prints the real error to stderr.
+		return fmt.Errorf("%w (cleanup also failed: %v)", bodyErr, cleanupErr)
 	default:
 		return errors.Join(bodyErr, fmt.Errorf("cleanup failed: %w", cleanupErr))
 	}
@@ -955,6 +1188,14 @@ func seqValues(v vm.Value) ([]vm.Value, error) {
 	case *vm.LazySeq:
 		seq = x.Resolve()
 	case *vm.Range:
+		seq = x
+	case *vm.ArrayVectorSeq:
+		seq = x
+	case *vm.PersistentVectorSeq:
+		seq = x
+	case *vm.ChunkedCons:
+		seq = x
+	case *vm.Repeat:
 		seq = x
 	default:
 		return nil, fmt.Errorf("expected a sequential collection, got %s", argType(v))
@@ -1131,6 +1372,11 @@ func (c markingContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, boo
 
 func (c markingContext) RunOnTarget(targetNode *graph.Node, target Target, subGraph *graph.Graph) error {
 	return markRPCError(c.inner.RunOnTarget(targetNode, target, subGraph))
+}
+
+func (c markingContext) RunParallel(node *graph.Node, branches []*graph.Graph) ([]BranchOutcome, error) {
+	outcomes, err := c.inner.RunParallel(node, branches)
+	return outcomes, markRPCError(err)
 }
 
 // ctxValue is the opaque let-go value wrapping an ExecContext.

@@ -5,4 +5,4 @@
 (exec "date")
 
 ;; this node has name `date2`
-(def date2 (exec ["date" "+%Y%m%d-%H%M%S"]))
+(named :date2 (exec ["date" "+%Y%m%d-%H%M%S"]))

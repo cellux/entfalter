@@ -4,10 +4,12 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/nooga/let-go/pkg/vm"
 
@@ -61,6 +63,9 @@ var defaultOutput io.Writer = os.Stdout
 type jsonlReporter struct {
 	w      io.Writer
 	target *protocol.NodeRef
+	// mu serializes concurrent writes so parallel branches can never interleave
+	// partial JSONL lines. It is shared across WithTarget copies.
+	mu *sync.Mutex
 }
 
 // NewJSONLReporter returns a Reporter that writes raw JSONL response lines to w
@@ -69,7 +74,7 @@ func NewJSONLReporter(w io.Writer) Reporter {
 	if w == nil {
 		w = defaultOutput
 	}
-	return jsonlReporter{w: w}
+	return jsonlReporter{w: w, mu: &sync.Mutex{}}
 }
 
 // DefaultReporter returns the standard JSONL reporter writing to defaultOutput
@@ -77,10 +82,14 @@ func NewJSONLReporter(w io.Writer) Reporter {
 func DefaultReporter() Reporter { return NewJSONLReporter(defaultOutput) }
 
 func (r jsonlReporter) WithTarget(target *protocol.NodeRef) Reporter {
-	return jsonlReporter{w: r.w, target: target}
+	return jsonlReporter{w: r.w, target: target, mu: r.mu}
 }
 
 func (r jsonlReporter) NodeResponse(_ *graph.Node, _ protocol.Response, raw []byte) error {
+	if r.mu != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+	}
 	out := raw
 	if r.target != nil {
 		spliced, err := spliceTarget(raw, r.target)
@@ -103,6 +112,10 @@ type resultRecord struct {
 }
 
 func (r jsonlReporter) NodeResult(node *graph.Node, result any) error {
+	if r.mu != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+	}
 	rec := resultRecord{
 		Node:   &protocol.NodeRef{ID: node.ID, Name: node.Name},
 		Result: result,
@@ -120,6 +133,41 @@ func (r jsonlReporter) NodeResult(node *graph.Node, result any) error {
 		return fmt.Errorf("writing result: %w", err)
 	}
 	return nil
+}
+
+// lockedReporter wraps any Reporter in a shared mutex so that concurrent
+// parallel branches cannot race a lock-free custom Reporter's internal state.
+// WithTarget returns a view sharing the same mutex.
+type lockedReporter struct {
+	inner Reporter
+	mu    *sync.Mutex
+}
+
+// newLockedReporter wraps r, short-circuiting if it is already locked so nested
+// parallel calls never stack redundant locks.
+func newLockedReporter(r Reporter) Reporter {
+	if _, ok := r.(*lockedReporter); ok {
+		return r
+	}
+	return &lockedReporter{inner: r, mu: &sync.Mutex{}}
+}
+
+func (r *lockedReporter) NodeResponse(node *graph.Node, resp protocol.Response, raw []byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inner.NodeResponse(node, resp, raw)
+}
+
+func (r *lockedReporter) NodeResult(node *graph.Node, result any) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.inner.NodeResult(node, result)
+}
+
+func (r *lockedReporter) WithTarget(target *protocol.NodeRef) Reporter {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return &lockedReporter{inner: r.inner.WithTarget(target), mu: r.mu}
 }
 
 // spliceTarget inserts `"target":<json>,` immediately after the leading `{` of
@@ -211,6 +259,11 @@ type execContext struct {
 	// canonical *graph.Node pointer. It lives on the context (never on the
 	// immutable Graph), so repeated runs of the same sub-graph stay isolated.
 	nodeState map[*graph.Node]*vm.PersistentMap
+	// parentTargets and parentNodeState are read-only snapshots inherited by a
+	// parallel branch context so it can see targets and node data registered
+	// before the parallel node. Writes always go to the branch-local maps.
+	parentTargets   map[*graph.Node]core.Target
+	parentNodeState map[*graph.Node]*vm.PersistentMap
 }
 
 // run dispatches each node through ent.core/run-node strictly one at a time.
@@ -363,9 +416,13 @@ func (c *execContext) RegisterTarget(node *graph.Node, target core.Target) {
 	c.targets[node] = target
 }
 
-// LookupTarget returns the SSH target registered for node.
+// LookupTarget returns the SSH target registered for node, falling back to the
+// read-only parent snapshot inherited by a parallel branch context.
 func (c *execContext) LookupTarget(node *graph.Node) (core.Target, bool) {
-	target, ok := c.targets[node]
+	if target, ok := c.targets[node]; ok {
+		return target, true
+	}
+	target, ok := c.parentTargets[node]
 	return target, ok
 }
 
@@ -382,12 +439,17 @@ func (c *execContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) {
 	c.nodeState[node] = data
 }
 
-// LookupNodeData returns node's runtime data snapshot, if one is recorded.
+// LookupNodeData returns node's runtime data snapshot, if one is recorded,
+// falling back to the read-only parent snapshot inherited by a parallel branch
+// context.
 func (c *execContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool) {
 	if node == nil {
 		return nil, false
 	}
-	data, ok := c.nodeState[node]
+	if data, ok := c.nodeState[node]; ok {
+		return data, true
+	}
+	data, ok := c.parentNodeState[node]
 	return data, ok
 }
 
@@ -398,6 +460,153 @@ func (c *execContext) RunOnTarget(targetNode *graph.Node, target core.Target, su
 	child := c.reporter.WithTarget(&protocol.NodeRef{ID: targetNode.ID, Name: targetNode.Name})
 	factory := func() (Session, error) { return openTargetSession(target) }
 	return Run(factory, subGraph, child)
+}
+
+// RunParallel executes every branch graph concurrently in an isolated child
+// context, waits for all branches to finish (so a sibling's with-cleanup always
+// runs), merges branch-local target and node-data writes back, reports a
+// deterministic summary, and applies the parallel error-precedence rule.
+func (c *execContext) RunParallel(node *graph.Node, branches []*graph.Graph) ([]core.BranchOutcome, error) {
+	if len(branches) == 0 {
+		return nil, fmt.Errorf("engine: parallel requires at least one branch")
+	}
+	for i, b := range branches {
+		if b == nil {
+			return nil, fmt.Errorf("engine: parallel branch %d is nil", i)
+		}
+	}
+
+	locked := newLockedReporter(c.reporter)
+
+	// Flattened read-only snapshots: inherited ancestors plus this context's own
+	// state, so a nested parallel sees every ancestor too.
+	snapTargets := make(map[*graph.Node]core.Target, len(c.parentTargets)+len(c.targets))
+	for n, t := range c.parentTargets {
+		snapTargets[n] = t
+	}
+	for n, t := range c.targets {
+		snapTargets[n] = t
+	}
+	snapNodeState := make(map[*graph.Node]*vm.PersistentMap, len(c.parentNodeState)+len(c.nodeState))
+	for n, d := range c.parentNodeState {
+		snapNodeState[n] = d
+	}
+	for n, d := range c.nodeState {
+		snapNodeState[n] = d
+	}
+
+	outcomes := make([]core.BranchOutcome, len(branches))
+	children := make([]*execContext, len(branches))
+	var wg sync.WaitGroup
+	for i, branch := range branches {
+		wg.Add(1)
+		go func(i int, branch *graph.Graph) {
+			defer wg.Done()
+			name := branch.Name()
+			if name == "" {
+				name = fmt.Sprintf("branch-%d", i)
+			}
+			child := newExecContext(c.open, nil, locked)
+			child.parentTargets = snapTargets
+			child.parentNodeState = snapNodeState
+			runErr := child.run(branch)
+			closeErr := child.close()
+			err := runErr
+			if err == nil {
+				err = closeErr
+			}
+			children[i] = child
+			status := "ok"
+			if err != nil {
+				status = "failed"
+			}
+			outcomes[i] = core.BranchOutcome{Index: i, Name: name, Status: status, Err: err}
+		}(i, branch)
+	}
+	wg.Wait()
+
+	mergeParallelState(c, children)
+
+	summary := make([]map[string]any, len(outcomes))
+	overallStatus := 0
+	for i, o := range outcomes {
+		entry := map[string]any{"index": i, "name": o.Name, "status": o.Status}
+		// Exact sentinel check: a joined cleanup error that merely contains
+		// ErrNodeFailed still carries a real error worth reporting.
+		if o.Err != nil && o.Err != core.ErrNodeFailed {
+			entry["error"] = o.Err.Error()
+		}
+		summary[i] = entry
+		if o.Status != "ok" {
+			overallStatus = 1
+		}
+	}
+	if repErr := c.reporter.NodeResult(node, map[string]any{"branches": summary, "status": overallStatus}); repErr != nil {
+		return outcomes, repErr
+	}
+
+	var nonNodeErrs []error
+	failed := false
+	allNodeFailures := true
+	for _, o := range outcomes {
+		if o.Err == nil {
+			continue
+		}
+		failed = true
+		if o.Err == core.ErrNodeFailed {
+			continue
+		}
+		allNodeFailures = false
+		// Exact-sentinel check above means errors.Is is only reachable for a
+		// joined error that already emitted its failing line.
+		if errors.Is(o.Err, core.ErrNodeFailed) {
+			nonNodeErrs = append(nonNodeErrs, fmt.Errorf("parallel branch %q: %v", o.Name, o.Err))
+		} else {
+			nonNodeErrs = append(nonNodeErrs, fmt.Errorf("parallel branch %q: %w", o.Name, o.Err))
+		}
+	}
+	if !failed {
+		return outcomes, nil
+	}
+	if allNodeFailures {
+		return outcomes, core.ErrNodeFailed
+	}
+	return outcomes, errors.Join(nonNodeErrs...)
+}
+
+// mergeParallelState copies branch-local writes back into the parent context
+// after every branch has completed. A node written by more than one branch
+// (only possible when the same unnamed graph was passed twice) is skipped, so
+// the merge can never nondeterministically clobber one branch's state.
+func mergeParallelState(parent *execContext, children []*execContext) {
+	targetWriters := make(map[*graph.Node]int)
+	stateWriters := make(map[*graph.Node]int)
+	for _, child := range children {
+		if child == nil {
+			continue
+		}
+		for n := range child.targets {
+			targetWriters[n]++
+		}
+		for n := range child.nodeState {
+			stateWriters[n]++
+		}
+	}
+	for _, child := range children {
+		if child == nil {
+			continue
+		}
+		for n, t := range child.targets {
+			if targetWriters[n] == 1 {
+				parent.targets[n] = t
+			}
+		}
+		for n, d := range child.nodeState {
+			if stateWriters[n] == 1 {
+				parent.nodeState[n] = d
+			}
+		}
+	}
 }
 
 // targetSessionFactory opens a Session for one target. It is a seam so tests
@@ -433,5 +642,6 @@ func decode(line []byte) (protocol.Response, error) {
 // compile-time assertions keep the interfaces in sync.
 var (
 	_ core.ExecContext = (*execContext)(nil)
+	_ Reporter         = (*lockedReporter)(nil)
 	_ Reporter         = jsonlReporter{}
 )

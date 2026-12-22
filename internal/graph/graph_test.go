@@ -50,31 +50,118 @@ func TestAddCopiesArgs(t *testing.T) {
 	}
 }
 
-func TestAssignNames(t *testing.T) {
+func TestGraphName(t *testing.T) {
 	g := New()
-	a := g.Add(execVar(), vm.String("a"))
-	b := g.Add(execVar(), vm.String("b"))
-
-	if err := g.AssignNames(map[string]*Node{"x": a, "y": b}); err != nil {
-		t.Fatal(err)
+	if g.Name() != "" {
+		t.Fatalf("New().Name() = %q, want empty", g.Name())
 	}
-	if a.Name != "x" || b.Name != "y" {
-		t.Fatalf("names = %q, %q; want x, y", a.Name, b.Name)
+	g.SetName("exec.ent")
+	if g.Name() != "exec.ent" {
+		t.Fatalf("Name() = %q, want exec.ent", g.Name())
 	}
 }
 
-func TestAssignNamesRejectsMultipleNames(t *testing.T) {
+func TestValidNodeName(t *testing.T) {
+	valid := []string{"a", "date2", "date-2", "install-pkg!", "_x", "x_1"}
+	for _, name := range valid {
+		if !ValidNodeName(name) {
+			t.Errorf("ValidNodeName(%q) = false, want true", name)
+		}
+	}
+	invalid := []string{"", ":a", "a/b", "a b", "a\tb", "a\nb", " a", "a "}
+	for _, name := range invalid {
+		if ValidNodeName(name) {
+			t.Errorf("ValidNodeName(%q) = true, want false", name)
+		}
+	}
+}
+
+func TestSetNodeName(t *testing.T) {
+	g := New()
+	a := g.Add(execVar(), vm.String("a"))
+	b := g.Add(execVar(), vm.String("b"))
+	if err := g.SetNodeName(a, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if a.Name != "first" {
+		t.Fatalf("a.Name = %q, want first", a.Name)
+	}
+	// Setting the same name again is idempotent.
+	if err := g.SetNodeName(a, "first"); err != nil {
+		t.Fatalf("re-setting the same name: %v", err)
+	}
+	if err := g.SetNodeName(b, "second"); err != nil {
+		t.Fatal(err)
+	}
+	if b.Name != "second" {
+		t.Fatalf("b.Name = %q, want second", b.Name)
+	}
+}
+
+func TestSetNodeNameRejectsBadNames(t *testing.T) {
+	g := New()
+	n := g.Add(execVar(), vm.String("a"))
+	for _, name := range []string{"", ":a", "a/b", "a b"} {
+		if err := g.SetNodeName(n, name); err == nil {
+			t.Errorf("SetNodeName(%q) succeeded, want an error", name)
+		}
+	}
+	if n.Name != "" {
+		t.Fatalf("rejected name mutated the node: %q", n.Name)
+	}
+}
+
+func TestSetNodeNameRejectsForeignNode(t *testing.T) {
+	g := New()
+	g.Add(execVar(), vm.String("a"))
+	foreign := New().Add(execVar(), vm.String("b"))
+	if err := g.SetNodeName(foreign, "x"); err == nil {
+		t.Fatal("SetNodeName accepted a node from another graph")
+	}
+	if err := g.SetNodeName(nil, "x"); err == nil {
+		t.Fatal("SetNodeName accepted a nil node")
+	}
+}
+
+func TestSetNodeNameRejectsRenameAndDuplicate(t *testing.T) {
+	g := New()
+	a := g.Add(execVar(), vm.String("a"))
+	b := g.Add(execVar(), vm.String("b"))
+	if err := g.SetNodeName(a, "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetNodeName(a, "beta"); err == nil {
+		t.Fatal("renaming a node succeeded, want an error")
+	}
+	if err := g.SetNodeName(b, "alpha"); err == nil {
+		t.Fatal("duplicate name succeeded, want an error")
+	}
+	if b.Name != "" {
+		t.Fatalf("failed SetNodeName mutated b: %q", b.Name)
+	}
+}
+
+func TestNamedNodes(t *testing.T) {
 	g := New()
 	a := g.Add(execVar(), vm.String("a"))
 	g.Add(execVar(), vm.String("b"))
-
-	err := g.AssignNames(map[string]*Node{"zeta": a, "alpha": a})
-	if err == nil {
-		t.Fatal("expected an error")
+	c := g.Add(execVar(), vm.String("c"))
+	if err := g.SetNodeName(a, "alpha"); err != nil {
+		t.Fatal(err)
 	}
-	want := "node 1 is bound to multiple names: alpha, zeta"
-	if err.Error() != want {
-		t.Fatalf("error = %q, want %q", err, want)
+	if err := g.SetNodeName(c, "gamma"); err != nil {
+		t.Fatal(err)
+	}
+	got := g.NamedNodes()
+	if len(got) != 2 || got["alpha"] != a || got["gamma"] != c {
+		t.Fatalf("NamedNodes() = %v, want {alpha:a gamma:c}", got)
+	}
+	// The snapshot is independent of later name changes.
+	if err := g.SetNodeName(c, "gamma"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("snapshot changed size: %v", got)
 	}
 }
 

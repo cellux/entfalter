@@ -224,6 +224,20 @@ func TestQemuIdempotentAndFailureCleanup(t *testing.T) {
 	}
 }
 
+func countState(records []map[string]any, state string, changed bool) int {
+	n := 0
+	for _, rec := range records {
+		result, ok := rec["result"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if result["state"] == state && result["changed"] == changed {
+			n++
+		}
+	}
+	return n
+}
+
 func hasState(records []map[string]any, state string, changed bool) bool {
 	return firstState(records, state, changed) != nil
 }
@@ -254,6 +268,90 @@ func assertNoQemuProcess(t *testing.T, name string) {
 		cmdline := strings.ReplaceAll(string(data), "\x00", " ")
 		if strings.Contains(cmdline, needle) {
 			t.Fatalf("QEMU process still running for %s: %s", name, cmdline)
+		}
+	}
+}
+
+// parallelVmsDriverTemplate boots two QEMU VMs concurrently with (parallel
+// (named ...) (named ...)), runs a shared playbook against both targets, and
+// tears both down concurrently in the with-cleanup cleanup graph.
+const parallelVmsDriverTemplate = `(let [base {:image %q
+                  :cache-dir "../.cache/images"
+                  :state-dir "../.cache/vms"}
+      cfg1 (assoc base :name "test-par-vm1")
+      cfg2 (assoc base :name "test-par-vm2")]
+  (with-cleanup
+    (let [vms (parallel
+                (named :vm1 (qemu-vm cfg1))
+                (named :vm2 (qemu-vm cfg2)))]
+      (run [(:vm1 (:nodes vms)) (:vm2 (:nodes vms))]
+           (graph (exec "hostname"))))
+    (parallel
+      (named :c1 (qemu-vm (assoc cfg1 :state :absent)))
+      (named :c2 (qemu-vm (assoc cfg2 :state :absent))))))
+`
+
+func TestQemuParallelVmsEndToEnd(t *testing.T) {
+	_, src := qemuImageSource(t)
+	image := qemuImage(t, src)
+
+	g, err := load.Source("examples/qemu_parallel_test.ent", fmt.Sprintf(parallelVmsDriverTemplate, image))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	out, runErr := runGraph(t, g)
+	if runErr != nil {
+		t.Fatalf("run failed: %v\noutput:\n%s", runErr, out)
+	}
+	records := parseRecords(t, out)
+
+	if got := countState(records, "running", true); got < 2 {
+		t.Fatalf("found %d changed:true running records, want >= 2:\n%s", got, out)
+	}
+	if got := countState(records, "absent", true); got < 2 {
+		t.Fatalf("found %d changed:true absent records, want >= 2:\n%s", got, out)
+	}
+
+	// Each target must reach its own guest, even though both branch-local
+	// nodes have ID 1. Cloud-init sets each hostname to its VM name.
+	wantHosts := map[string]string{"vm1": "test-par-vm1", "vm2": "test-par-vm2"}
+	var completed []string
+	for _, rec := range records {
+		result := resultMap(t, rec)
+		if target, ok := rec["target"].(map[string]any); ok {
+			name, _ := target["name"].(string)
+			host, _ := result["stdout"].(string)
+			want, expected := wantHosts[name]
+			if !expected || result["status"] != float64(0) || strings.TrimSpace(host) != want {
+				t.Fatalf("unexpected hostname response for %q: %v\n%s", name, rec, out)
+			}
+			delete(wantHosts, name)
+			continue
+		}
+		if targets, ok := result["targets"].([]any); ok {
+			if result["status"] != float64(0) {
+				t.Fatalf("unsuccessful run completion: %v", rec)
+			}
+			for _, target := range targets {
+				ref, _ := target.(map[string]any)
+				name, _ := ref["name"].(string)
+				completed = append(completed, name)
+			}
+		}
+	}
+	if len(wantHosts) > 0 {
+		t.Fatalf("missing hostname results for %v:\n%s", wantHosts, out)
+	}
+	if len(completed) != 2 || completed[0] != "vm1" || completed[1] != "vm2" {
+		t.Fatalf("completed targets = %v, want [vm1 vm2]:\n%s", completed, out)
+	}
+
+	// Clean teardown: neither VM process nor state directory survives.
+	for _, name := range []string{"test-par-vm1", "test-par-vm2"} {
+		assertNoQemuProcess(t, name)
+		if _, err := os.Stat(filepath.Join(".cache", "vms", name)); !os.IsNotExist(err) {
+			t.Fatalf("VM %s directory was not removed: %v", name, err)
 		}
 	}
 }
