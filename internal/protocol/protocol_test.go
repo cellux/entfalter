@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -199,33 +198,6 @@ func failingLazySeq(t *testing.T) vm.Value {
 		t.Fatal(err)
 	}
 	return vm.NewLazySeq(thunk.(vm.Fn))
-}
-
-func TestBootstrapRequest(t *testing.T) {
-	const source = "print('hi')\n"
-	req := BootstrapRequest(source)
-
-	if req.RequestID != BootstrapRequestID {
-		t.Errorf("RequestID = %d, want %d", req.RequestID, BootstrapRequestID)
-	}
-	if BootstrapRequestID != 0 {
-		t.Errorf("BootstrapRequestID = %d, want 0", BootstrapRequestID)
-	}
-	if req.Node != nil {
-		t.Errorf("bootstrap request has a node: %+v", req.Node)
-	}
-	want := []any{"eval", source}
-	if !reflect.DeepEqual(req.Request, want) {
-		t.Errorf("Request = %#v, want %#v", req.Request, want)
-	}
-
-	raw, err := json.Marshal(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), `"node"`) {
-		t.Errorf("bootstrap JSON contains a node field: %s", raw)
-	}
 }
 
 func TestUnmarshalSuccessResponse(t *testing.T) {

@@ -12,12 +12,9 @@ import "embed"
 var FS embed.FS
 
 // Stub is the minimal inline server program passed to `python3 -c`. It
-// implements the JSONL request loop and the `eval` operator.
+// implements the JSONL request loop and the `eval` operator; every other
+// operator is installed on demand by py-rpc.
 func Stub() string { return read("stub.py") }
-
-// Bootstrap is the program sent in the initial `eval` request. It installs the
-// `exec` operator and its dispatch entry.
-func Bootstrap() string { return read("bootstrap.py") }
 
 func read(name string) string {
 	src, err := FS.ReadFile(name)

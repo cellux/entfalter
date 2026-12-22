@@ -44,7 +44,7 @@ func (f *fakeSession) Close() error {
 	return f.closeErr
 }
 
-func ack() string { return `{"request_id":0}` + "\n" }
+func ack() string { return `{"request_id":1}` + "\n" }
 
 func jsonl(s string) string { return s + "\n" }
 
@@ -108,8 +108,8 @@ func TestExecuteReportsRawJSONL(t *testing.T) {
 	second := g.Add(core.ExecVar(), vm.NewArrayVector([]vm.Value{vm.String("date"), vm.String("+%Y")}))
 	second.Name = "date2"
 
-	firstLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"a\n","stderr":"","status":0}}`)
-	secondLine := jsonl(`{"request_id":2,"node":{"id":2,"name":"date2"},"result":{"stdout":"b\n","stderr":"","status":0}}`)
+	firstLine := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"a\n","stderr":"","status":0}}`)
+	secondLine := jsonl(`{"request_id":3,"node":{"id":2,"name":"date2"},"result":{"stdout":"b\n","stderr":"","status":0}}`)
 	s := &fakeSession{lines: []string{ack(), firstLine, secondLine}}
 
 	var out bytes.Buffer
@@ -117,7 +117,7 @@ func TestExecuteReportsRawJSONL(t *testing.T) {
 		t.Fatalf("Execute: %v", err)
 	}
 
-	// The bootstrap acknowledgment is internal; only node responses are reported.
+	// The install ack is internal; only node responses are reported.
 	if got, want := out.String(), firstLine+secondLine; got != want {
 		t.Fatalf("output = %q, want %q", got, want)
 	}
@@ -125,30 +125,30 @@ func TestExecuteReportsRawJSONL(t *testing.T) {
 	if len(s.sent) != 3 {
 		t.Fatalf("sent %d requests, want 3", len(s.sent))
 	}
-	if s.sent[0].RequestID != protocol.BootstrapRequestID {
-		t.Errorf("bootstrap request_id = %d, want 0", s.sent[0].RequestID)
+	if s.sent[0].RequestID != 1 {
+		t.Errorf("install request_id = %d, want 1", s.sent[0].RequestID)
 	}
 	if s.sent[0].Request[0] != "eval" || s.sent[0].Node != nil {
-		t.Errorf("bootstrap request = %+v", s.sent[0])
+		t.Errorf("install request = %+v", s.sent[0])
 	}
 	if src, _ := s.sent[0].Request[1].(string); src == "" {
-		t.Errorf("bootstrap source is empty")
+		t.Errorf("install source is empty")
 	}
-	for i, want := range []int{1, 2} {
+	for i, want := range []int{2, 3} {
 		req := s.sent[i+1]
 		if req.RequestID != want {
 			t.Errorf("request %d request_id = %d, want %d", i, req.RequestID, want)
 		}
-		if req.Node == nil || req.Node.ID != want {
-			t.Errorf("request %d node = %+v, want id %d", i, req.Node, want)
+		if req.Node == nil || req.Node.ID != i+1 {
+			t.Errorf("request %d node = %+v, want id %d", i, req.Node, i+1)
 		}
 	}
 }
 
 func TestExecuteReporterObservesNodesInOrder(t *testing.T) {
 	g := stringGraph("a", "b")
-	firstLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
-	secondLine := jsonl(`{"request_id":2,"node":{"id":2},"result":{"stdout":"","stderr":"","status":0}}`)
+	firstLine := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+	secondLine := jsonl(`{"request_id":3,"node":{"id":2},"result":{"stdout":"","stderr":"","status":0}}`)
 	s := &fakeSession{lines: []string{ack(), firstLine, secondLine}}
 
 	reporter := newRecordingReporter()
@@ -162,7 +162,7 @@ func TestExecuteReporterObservesNodesInOrder(t *testing.T) {
 		if call.nodeID != i+1 {
 			t.Errorf("call %d node id = %d, want %d", i, call.nodeID, i+1)
 		}
-		if call.resp.RequestID != i+1 || call.resp.Result == nil {
+		if call.resp.RequestID != i+2 || call.resp.Result == nil {
 			t.Errorf("call %d response = %+v", i, call.resp)
 		}
 		if call.raw != []string{firstLine, secondLine}[i] {
@@ -176,8 +176,8 @@ func TestExecuteReporterErrorAborts(t *testing.T) {
 	g := stringGraph("a", "b")
 	s := &fakeSession{lines: []string{
 		ack(),
-		jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
-		jsonl(`{"request_id":2,"node":{"id":2},"result":{"stdout":"","stderr":"","status":0}}`),
+		jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
+		jsonl(`{"request_id":3,"node":{"id":2},"result":{"stdout":"","stderr":"","status":0}}`),
 	}}
 
 	reporter := newRecordingReporter()
@@ -196,8 +196,8 @@ func TestExecuteReporterErrorAborts(t *testing.T) {
 
 func TestExecuteReportsFailingNodeBeforeErrNodeFailed(t *testing.T) {
 	for name, line := range map[string]string{
-		"nonzero status": jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":3}}`),
-		"node error":     jsonl(`{"request_id":1,"node":{"id":1},"error":{"type":"FileNotFoundError","message":"boom"}}`),
+		"nonzero status": jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":3}}`),
+		"node error":     jsonl(`{"request_id":2,"node":{"id":1},"error":{"type":"FileNotFoundError","message":"boom"}}`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := &fakeSession{lines: []string{ack(), line}}
@@ -220,9 +220,9 @@ func TestExecuteStopsAfterNonzeroStatus(t *testing.T) {
 	g := stringGraph("a", "b", "c")
 	s := &fakeSession{lines: []string{
 		ack(),
-		jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
-		jsonl(`{"request_id":2,"node":{"id":2},"result":{"stdout":"","stderr":"bad","status":3}}`),
-		jsonl(`{"request_id":3,"node":{"id":3},"result":{"stdout":"","stderr":"","status":0}}`),
+		jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
+		jsonl(`{"request_id":3,"node":{"id":2},"result":{"stdout":"","stderr":"bad","status":3}}`),
+		jsonl(`{"request_id":4,"node":{"id":3},"result":{"stdout":"","stderr":"","status":0}}`),
 	}}
 
 	var out bytes.Buffer
@@ -239,16 +239,22 @@ func TestExecuteStopsAfterNonzeroStatus(t *testing.T) {
 }
 
 func TestExecuteEncodingErrorStopsBeforeSend(t *testing.T) {
+	// A Go-registered op calls ctx.RPC directly, so no operator install is sent
+	// before the encoding guard rejects the argument.
+	op, cleanup := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		return ctx.RPC(node, "exec", []vm.Value{vm.NewPersistentSet([]vm.Value{vm.String("a")})})
+	})
+	defer cleanup()
 	g := graph.New()
-	g.Add(core.ExecVar(), vm.NewPersistentSet([]vm.Value{vm.String("a")})) // unsupported argument
-	s := &fakeSession{lines: []string{ack()}}
+	g.Add(op)
+	s := &fakeSession{}
 
 	var out bytes.Buffer
 	err := Execute(s, g, NewJSONLReporter(&out))
 	if err == nil || errors.Is(err, ErrNodeFailed) {
 		t.Fatalf("err = %v, want an encoding error", err)
 	}
-	// The encoding error must fail before even opening/bootstrapping the session.
+	// The encoding error must fail before even opening the session.
 	if len(s.sent) != 0 {
 		t.Fatalf("sent %d requests, want 0 (encoding failed before session open)", len(s.sent))
 	}
@@ -260,7 +266,7 @@ func TestExecuteNilReporterFallsBack(t *testing.T) {
 	defaultOutput = &buf
 	defer func() { defaultOutput = orig }()
 
-	line := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+	line := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
 	s := &fakeSession{lines: []string{ack(), line}}
 	if err := Execute(s, stringGraph("a"), nil); err != nil {
 		t.Fatalf("Execute: %v", err)
@@ -300,7 +306,7 @@ func TestExecuteRejectsMalformedResponse(t *testing.T) {
 func TestExecuteRejectsMismatchedRequestID(t *testing.T) {
 	s := &fakeSession{lines: []string{
 		ack(),
-		jsonl(`{"request_id":99,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
+		jsonl(`{"request_id":100,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
 	}}
 	reporter := newRecordingReporter()
 	err := Execute(s, stringGraph("a"), reporter)
@@ -312,27 +318,27 @@ func TestExecuteRejectsMismatchedRequestID(t *testing.T) {
 	}
 }
 
-func TestExecuteBootstrapError(t *testing.T) {
+func TestExecuteInstallError(t *testing.T) {
 	s := &fakeSession{lines: []string{
-		jsonl(`{"request_id":0,"error":{"type":"SyntaxError","message":"bad syntax","traceback":"Traceback..."}}`),
+		jsonl(`{"request_id":1,"error":{"type":"SyntaxError","message":"bad syntax","traceback":"Traceback..."}}`),
 	}}
 	reporter := newRecordingReporter()
 	err := Execute(s, stringGraph("a"), reporter)
 	if err == nil || !strings.Contains(err.Error(), "SyntaxError") {
-		t.Fatalf("err = %v, want a bootstrap SyntaxError", err)
+		t.Fatalf("err = %v, want an install SyntaxError", err)
 	}
 	if len(reporter.state.calls) != 0 {
-		t.Fatalf("Reporter called for a bootstrap error")
+		t.Fatalf("Reporter called for an install error")
 	}
 	if len(s.sent) != 1 {
-		t.Fatalf("sent %d requests, want only the bootstrap", len(s.sent))
+		t.Fatalf("sent %d requests, want only the install eval", len(s.sent))
 	}
 }
 
-func TestExecuteRejectsUnexpectedBootstrapRequestID(t *testing.T) {
-	s := &fakeSession{lines: []string{jsonl(`{"request_id":7}`)}}
+func TestExecuteRejectsUnexpectedInstallRequestID(t *testing.T) {
+	s := &fakeSession{lines: []string{jsonl(`{"request_id":8}`)}}
 	if err := Execute(s, stringGraph("a"), newRecordingReporter()); err == nil {
-		t.Fatal("expected a bootstrap correlation error")
+		t.Fatal("expected an install correlation error")
 	}
 }
 
@@ -368,16 +374,16 @@ func TestExecuteCustomGoOp(t *testing.T) {
 	g := graph.New()
 	g.Add(op, vm.String("x"))
 	line := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"ok","stderr":"","status":0}}`)
-	s := &fakeSession{lines: []string{ack(), line}}
+	s := &fakeSession{lines: []string{line}}
 
 	var out bytes.Buffer
 	if err := Execute(s, g, NewJSONLReporter(&out)); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if len(s.sent) != 2 {
-		t.Fatalf("sent %d requests, want bootstrap + one node", len(s.sent))
+	if len(s.sent) != 1 {
+		t.Fatalf("sent %d requests, want one node", len(s.sent))
 	}
-	if got := s.sent[1].Request[0]; got != "custom-wire" {
+	if got := s.sent[0].Request[0]; got != "custom-wire" {
 		t.Fatalf("wire op = %v, want custom-wire", got)
 	}
 	if out.String() != line {
@@ -386,7 +392,7 @@ func TestExecuteCustomGoOp(t *testing.T) {
 
 	// A failing RPC from a Go-registered op must still surface ErrNodeFailed.
 	failLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":2}}`)
-	failSession := &fakeSession{lines: []string{ack(), failLine}}
+	failSession := &fakeSession{lines: []string{failLine}}
 	var failOut bytes.Buffer
 	err := Execute(failSession, g, NewJSONLReporter(&failOut))
 	if !errors.Is(err, ErrNodeFailed) {
@@ -437,7 +443,7 @@ func TestExecuteConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			line := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+			line := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
 			s := &fakeSession{lines: []string{ack(), line}}
 			errs[i] = Execute(s, stringGraph("a"), NewJSONLReporter(io.Discard))
 		}(i)
@@ -475,7 +481,7 @@ func TestRunLazySessionLifecycle(t *testing.T) {
 	t.Run("first rpc opens and bootstraps once", func(t *testing.T) {
 		opens := 0
 		var s *fakeSession
-		line := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+		line := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
 		err := Run(func() (Session, error) {
 			opens++
 			s = &fakeSession{lines: []string{ack(), line}}
@@ -499,7 +505,7 @@ func TestRunLazySessionLifecycle(t *testing.T) {
 func TestRunClosesSession(t *testing.T) {
 	s := &fakeSession{lines: []string{
 		ack(),
-		jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
+		jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
 	}}
 
 	if err := Run(factoryFor(s), stringGraph("a"), NewJSONLReporter(io.Discard)); err != nil {
@@ -514,7 +520,7 @@ func TestRunReportsCloseError(t *testing.T) {
 	s := &fakeSession{
 		lines: []string{
 			ack(),
-			jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
+			jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
 		},
 		closeErr: errors.New("close boom"),
 	}
@@ -530,7 +536,7 @@ func TestRunKeepsExecutionErrorOverCloseError(t *testing.T) {
 	s := &fakeSession{
 		lines: []string{
 			ack(),
-			jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":2}}`),
+			jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":2}}`),
 		},
 		closeErr: errors.New("close boom"),
 	}
@@ -570,7 +576,6 @@ func TestEnsurePythonOpInstallsOnce(t *testing.T) {
 
 	reporter := newRecordingReporter()
 	s := &fakeSession{lines: []string{
-		ack(),
 		jsonl(`{"request_id":1}`), // eval ack for the first install
 	}}
 	if err := Execute(s, g, reporter); err != nil {
@@ -579,15 +584,15 @@ func TestEnsurePythonOpInstallsOnce(t *testing.T) {
 	if installs != 2 {
 		t.Fatalf("method ran %d times, want 2", installs)
 	}
-	// bootstrap + one eval install only.
-	if len(s.sent) != 2 {
-		t.Fatalf("sent %d requests, want bootstrap + one eval", len(s.sent))
+	// One eval install only; the second node reuses the cached install.
+	if len(s.sent) != 1 {
+		t.Fatalf("sent %d requests, want one eval", len(s.sent))
 	}
-	if got := s.sent[1].Request[0]; got != "eval" {
+	if got := s.sent[0].Request[0]; got != "eval" {
 		t.Fatalf("install request op = %v, want eval", got)
 	}
-	if s.sent[1].RequestID != 1 {
-		t.Fatalf("install request_id = %d, want 1", s.sent[1].RequestID)
+	if s.sent[0].RequestID != 1 {
+		t.Fatalf("install request_id = %d, want 1", s.sent[0].RequestID)
 	}
 	if len(reporter.state.calls) != 0 {
 		t.Fatalf("Reporter saw %d install acks, want 0", len(reporter.state.calls))
@@ -601,11 +606,11 @@ func TestReporterTargetAttribution(t *testing.T) {
 	t.Run("node response spliced", func(t *testing.T) {
 		var buf bytes.Buffer
 		rep := NewJSONLReporter(&buf).WithTarget(target)
-		raw := []byte(`{"request_id":1,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n")
+		raw := []byte(`{"request_id":2,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n")
 		if err := rep.NodeResponse(&graph.Node{ID: 2}, protocol.Response{}, raw); err != nil {
 			t.Fatal(err)
 		}
-		want := `{"target":{"id":7,"name":"vm"},"request_id":1,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n"
+		want := `{"target":{"id":7,"name":"vm"},"request_id":2,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n"
 		if buf.String() != want {
 			t.Fatalf("output = %q, want %q", buf.String(), want)
 		}
@@ -614,7 +619,7 @@ func TestReporterTargetAttribution(t *testing.T) {
 	t.Run("top-level response unchanged", func(t *testing.T) {
 		var buf bytes.Buffer
 		rep := NewJSONLReporter(&buf)
-		raw := []byte(`{"request_id":1,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n")
+		raw := []byte(`{"request_id":2,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n")
 		if err := rep.NodeResponse(&graph.Node{ID: 2}, protocol.Response{}, raw); err != nil {
 			t.Fatal(err)
 		}
@@ -627,11 +632,11 @@ func TestReporterTargetAttribution(t *testing.T) {
 		var buf bytes.Buffer
 		inner := &protocol.NodeRef{ID: 9}
 		rep := NewJSONLReporter(&buf).WithTarget(target).WithTarget(inner)
-		raw := []byte(`{"request_id":1,"node":{"id":2},"result":{}}` + "\n")
+		raw := []byte(`{"request_id":2,"node":{"id":2},"result":{}}` + "\n")
 		if err := rep.NodeResponse(&graph.Node{ID: 2}, protocol.Response{}, raw); err != nil {
 			t.Fatal(err)
 		}
-		want := `{"target":{"id":9},"request_id":1,"node":{"id":2},"result":{}}` + "\n"
+		want := `{"target":{"id":9},"request_id":2,"node":{"id":2},"result":{}}` + "\n"
 		if buf.String() != want {
 			t.Fatalf("output = %q, want %q", buf.String(), want)
 		}
@@ -686,9 +691,9 @@ func TestExecuteWithCleanup(t *testing.T) {
 	newSession := func(bodyLine, cleanupLine string) *fakeSession {
 		return &fakeSession{lines: []string{ack(), bodyLine, cleanupLine}}
 	}
-	okBody := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
-	okCleanup := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
-	failBody := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":1}}`)
+	okBody := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+	okCleanup := jsonl(`{"request_id":3,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+	failBody := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":1}}`)
 
 	t.Run("success", func(t *testing.T) {
 		s := newSession(okBody, okCleanup)
@@ -714,7 +719,7 @@ func TestExecuteWithCleanup(t *testing.T) {
 	})
 
 	t.Run("dual ErrNodeFailed returns body failure", func(t *testing.T) {
-		failCleanup := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":3}}`)
+		failCleanup := jsonl(`{"request_id":3,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":3}}`)
 		s := newSession(failBody, failCleanup)
 		err := Execute(s, cleanupGraph(t, body, cleanup), NewJSONLReporter(io.Discard))
 		if !errors.Is(err, ErrNodeFailed) {
@@ -753,7 +758,7 @@ func TestExecuteRunTargets(t *testing.T) {
 	defer unregister()
 
 	sub := stringGraph("date")
-	innerLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"now\n","stderr":"","status":0}}`)
+	innerLine := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"now\n","stderr":"","status":0}}`)
 
 	buildGraph := func(t *testing.T, targetNodes ...*graph.Node) *graph.Graph {
 		t.Helper()
@@ -796,7 +801,7 @@ func TestExecuteRunTargets(t *testing.T) {
 			t.Fatal("target session was not closed")
 		}
 		// The inner response is attributed to the target node (id 1).
-		attributed := `{"target":{"id":1},"request_id":1,"node":{"id":1},"result":{"stdout":"now\n","stderr":"","status":0}}`
+		attributed := `{"target":{"id":1},"request_id":2,"node":{"id":1},"result":{"stdout":"now\n","stderr":"","status":0}}`
 		if !strings.Contains(out.String(), attributed) {
 			t.Fatalf("output = %q, want it to contain %q", out.String(), attributed)
 		}

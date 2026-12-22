@@ -14,9 +14,6 @@ import (
 	"ent/internal/graph"
 )
 
-// BootstrapRequestID is the request ID reserved for the bootstrap eval request.
-const BootstrapRequestID = 0
-
 // NodeRef identifies a node in a request or response. Name is omitted when the
 // node is anonymous.
 type NodeRef struct {
@@ -263,19 +260,13 @@ func typeName(v vm.Value) string {
 }
 
 // EvalRequest builds an eval request carrying Python source. It is used for
-// both the bootstrap program and per-session operator installation; it carries
-// no node field because it is not attributed to any graph node.
+// per-session operator installation; it carries no node field because it is
+// not attributed to any graph node.
 func EvalRequest(requestID int, source string) Request {
 	return Request{
 		RequestID: requestID,
 		Request:   []any{"eval", source},
 	}
-}
-
-// BootstrapRequest builds the initial eval request carrying the Python
-// bootstrap source. It always uses BootstrapRequestID.
-func BootstrapRequest(source string) Request {
-	return EvalRequest(BootstrapRequestID, source)
 }
 
 // DecodeValue converts a JSON-decoded value (as produced by encoding/json with

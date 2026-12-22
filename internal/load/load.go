@@ -17,6 +17,7 @@ import (
 
 	"ent/internal/core"
 	"ent/internal/graph"
+	"ent/internal/pygen"
 )
 
 // loadMu serializes evaluation. let-go keeps process-global runtime state (the
@@ -158,7 +159,19 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 		ns.Unmap(vm.Symbol(name))
 	}
 
+	// Pre-alias `py` -> ent.pygen so a .ent file can write (py/define ...)
+	// without a filesystem require.
+	pygenNS := pygen.Namespace()
+	if pygenNS == nil {
+		return nil, fmt.Errorf("%s: %s is not registered", filename, pygen.NamespaceName)
+	}
+	ns.Alias(vm.Symbol("py"), pygenNS)
+
+	// rt.CurrentNS must point at the script namespace before the reader sees
+	// any source so auto-resolved keywords (::helper, ::py/foo) bind to this
+	// namespace and its aliases.
 	prevNS := rt.CurrentNS.Deref()
+	rt.CurrentNS.SetRoot(ns)
 	defer rt.CurrentNS.SetRoot(prevNS)
 
 	// Defense in depth: route let-go printing at *out* to io.Discard for the

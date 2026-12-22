@@ -18,6 +18,7 @@ import (
 	"github.com/nooga/let-go/pkg/vm"
 
 	"ent/internal/graph"
+	"ent/internal/pygen"
 )
 
 // NamespaceName is the internal namespace that owns the node surface.
@@ -26,11 +27,11 @@ const NamespaceName = "ent.core"
 //go:embed core.lg
 var coreSrc string
 
+//go:embed exec.lg
+var execLg string
+
 //go:embed qemu_vm.lg
 var qemuVMLg string
-
-//go:embed qemu_vm.py
-var qemuVMPy string
 
 // initErr is set if compiling the embedded ent.core source fails at init.
 var initErr error
@@ -52,12 +53,15 @@ func initCore() error {
 		return err
 	}
 
-	// qemu-vm reads the embedded Python operator source through this private
-	// var; it is never bundled into internal/python/bootstrap.py.
-	ns.Def("qemu-vm-py*", vm.String(qemuVMPy)).SetPrivate()
+	// Pre-alias `py` -> ent.pygen so core.lg and every .ent script can write
+	// (py/define ...) without a filesystem require.
+	if pygenNS := pygen.Namespace(); pygenNS != nil {
+		ns.Alias(vm.Symbol("py"), pygenNS)
+	}
 
 	for _, src := range []struct{ name, text string }{
 		{"ent.core/core.lg", coreSrc},
+		{"ent.core/exec.lg", execLg},
 		{"ent.core/qemu_vm.lg", qemuVMLg},
 	} {
 		ctx := compiler.NewCompiler(vm.NewConsts(), ns)
@@ -86,6 +90,11 @@ func registerPrimitives(ns *vm.Namespace) error {
 		"run-with-cleanup*": runWithCleanup,
 		"graph?*":           graphPred,
 		"node?*":            nodePred,
+		"make-node*":        makeNode,
+		"commit-node*":      commitNode,
+		"attach-node-run*":  attachNodeRun,
+		"lookup-node-run*":  lookupNodeRun,
+		"has-python-op?*":   hasPythonOpPrim,
 	}
 	for name, fn := range prims {
 		prim, err := vm.NativeFnType.Wrap(fn)
@@ -215,6 +224,7 @@ type Target struct {
 type ExecContext interface {
 	RPCContext
 	EnsurePythonOp(name, source string) error
+	HasPythonOp(name string) bool
 	ReportNode(node *graph.Node, result any) error
 	RunSubGraph(g *graph.Graph) error
 	RegisterTarget(node *graph.Node, target Target)
@@ -378,6 +388,131 @@ func nodeArgs(vs []vm.Value) (vm.Value, error) {
 		return vm.NIL, fmt.Errorf("node-args*: argument is %s, want an ent.node", argType(vs[0]))
 	}
 	return vm.NewArrayVector(node.Args), nil
+}
+
+// makeNode implements ent.core/make-node*: (make-node* op & args). It builds a
+// draft node (ID 0) without touching any graph. defnode calls it in a
+// constructor function so `prepare` can run before commit-node* registers it.
+func makeNode(vs []vm.Value) (vm.Value, error) {
+	if len(vs) == 0 {
+		return vm.NIL, fmt.Errorf("make-node*: expected an operator argument")
+	}
+	op, ok := vs[0].(*vm.Var)
+	if !ok || op == nil {
+		return vm.NIL, fmt.Errorf("make-node*: operator must be a non-nil var, got %s", argType(vs[0]))
+	}
+	return graph.WrapNode(graph.NewNode(op, vs[1:]...)), nil
+}
+
+// commitNode implements ent.core/commit-node*: (commit-node* expected-op node).
+// It validates the draft and appends it to the active graph, returning the
+// registered node. Because a node only reaches the graph through this call, a
+// failed `prepare` can never leave a half-registered node behind.
+func commitNode(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 2 {
+		return vm.NIL, fmt.Errorf("commit-node*: expected 2 arguments, got %d", len(vs))
+	}
+	expected, ok := vs[0].(*vm.Var)
+	if !ok || expected == nil {
+		return vm.NIL, fmt.Errorf("commit-node*: first argument is %s, want a non-nil var", argType(vs[0]))
+	}
+	node, ok := graph.UnwrapNode(vs[1])
+	if !ok {
+		return vm.NIL, fmt.Errorf("commit-node*: second argument is %s, want an ent.node", argType(vs[1]))
+	}
+	if node.ID != 0 {
+		return vm.NIL, fmt.Errorf("commit-node*: node %d is already registered", node.ID)
+	}
+	if node.Op != expected {
+		return vm.NIL, fmt.Errorf("commit-node*: node operator %v does not match %v", node.Op, expected)
+	}
+	state := activeLoad.Load()
+	if state == nil || state.graph == nil {
+		return vm.NIL, fmt.Errorf("commit-node*: no load is active")
+	}
+	registered, err := state.graph.Append(node)
+	if err != nil {
+		return vm.NIL, err
+	}
+	return graph.WrapNode(registered), nil
+}
+
+// runFnMetaKey is the var metadata key defnode stores its execution handler at.
+var runFnMetaKey = vm.Keyword("ent.core/run-fn")
+
+// attachNodeRun implements ent.core/attach-node-run*: (attach-node-run* op-var
+// run-fn). It stores run-fn in op-var's metadata so node dispatch needs no
+// global multimethod entry and leaks nothing across repeated loads.
+func attachNodeRun(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 2 {
+		return vm.NIL, fmt.Errorf("attach-node-run*: expected 2 arguments, got %d", len(vs))
+	}
+	op, ok := vs[0].(*vm.Var)
+	if !ok || op == nil {
+		return vm.NIL, fmt.Errorf("attach-node-run*: first argument is %s, want a non-nil var", argType(vs[0]))
+	}
+	fn, ok := vs[1].(vm.Fn)
+	if !ok {
+		return vm.NIL, fmt.Errorf("attach-node-run*: second argument is %s, want a function", argType(vs[1]))
+	}
+	meta := op.Meta()
+	var pm *vm.PersistentMap
+	switch m := meta.(type) {
+	case nil:
+		pm = vm.EmptyPersistentMap
+	case *vm.PersistentMap:
+		pm = m
+	default:
+		if meta == vm.NIL {
+			pm = vm.EmptyPersistentMap
+		} else {
+			return vm.NIL, fmt.Errorf("attach-node-run*: var metadata is %s, want a map", argType(meta))
+		}
+	}
+	op.SetMeta(pm.Assoc(runFnMetaKey, fn).(*vm.PersistentMap))
+	return vm.NIL, nil
+}
+
+// lookupNodeRun implements ent.core/lookup-node-run*: (lookup-node-run* op-var)
+// -> the stored run function, or nil.
+func lookupNodeRun(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 1 {
+		return vm.NIL, fmt.Errorf("lookup-node-run*: expected 1 argument, got %d", len(vs))
+	}
+	op, ok := vs[0].(*vm.Var)
+	if !ok || op == nil {
+		return vm.NIL, fmt.Errorf("lookup-node-run*: argument is %s, want a non-nil var", argType(vs[0]))
+	}
+	pm, ok := op.Meta().(*vm.PersistentMap)
+	if !ok {
+		return vm.NIL, nil
+	}
+	val := pm.ValueAt(runFnMetaKey)
+	if val == nil {
+		return vm.NIL, nil
+	}
+	return val, nil
+}
+
+// hasPythonOpPrim implements ent.core/has-python-op?*: (has-python-op?* ctx
+// name). It lets py-rpc skip transpilation when the operator is already
+// installed in the current session.
+func hasPythonOpPrim(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 2 {
+		return vm.NIL, fmt.Errorf("has-python-op?*: expected 2 arguments, got %d", len(vs))
+	}
+	ctx, ok := UnwrapContext(vs[0])
+	if !ok {
+		return vm.NIL, fmt.Errorf("has-python-op?*: first argument is %s, want an execution context", argType(vs[0]))
+	}
+	name, ok := vs[1].(vm.String)
+	if !ok || name == "" {
+		return vm.NIL, fmt.Errorf("has-python-op?*: second argument is %s, want a non-empty string", argType(vs[1]))
+	}
+	if ctx.HasPythonOp(string(name)) {
+		return vm.TRUE, nil
+	}
+	return vm.FALSE, nil
 }
 
 // coreVar returns a public ent.core var by name, or nil if it is not defined.
@@ -904,6 +1039,10 @@ func (c markingContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Va
 
 func (c markingContext) EnsurePythonOp(name, source string) error {
 	return markRPCError(c.inner.EnsurePythonOp(name, source))
+}
+
+func (c markingContext) HasPythonOp(name string) bool {
+	return c.inner.HasPythonOp(name)
 }
 
 func (c markingContext) ReportNode(node *graph.Node, result any) error {

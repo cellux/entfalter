@@ -161,7 +161,8 @@ func TestOtherOrderedSequentialCollections(t *testing.T) {
 }
 
 // TestExecNormalizesToVector verifies every accepted sequential form is stored
-// as a plain let-go vector, not the original list/lazy seq.
+// as a plain let-go vector on the node's prepared :cmd data, while the raw
+// argument stays untouched in node.Args[0].
 func TestExecNormalizesToVector(t *testing.T) {
 	g := mustLoad(t, `
 (exec '("a" "b"))
@@ -172,10 +173,14 @@ func TestExecNormalizesToVector(t *testing.T) {
 (exec (rest ["x" "a" "b"]))
 `)
 	for _, n := range g.Nodes() {
-		switch n.Args[0].(type) {
+		if len(n.Args) != 1 {
+			t.Errorf("node %d has %d args, want 1", n.ID, len(n.Args))
+		}
+		cmd := n.Data.ValueAt(vm.Keyword("cmd"))
+		switch cmd.(type) {
 		case vm.ArrayVector, vm.PersistentVector, *vm.PersistentVector:
 		default:
-			t.Errorf("node %d arg type = %T, want a vector", n.ID, n.Args[0])
+			t.Errorf("node %d :cmd type = %T, want a vector", n.ID, cmd)
 		}
 	}
 }
@@ -333,7 +338,8 @@ func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
 		"add-node*", "node-op*", "node-args*", "rpc*", "run-node",
 		"active-base-dir*", "with-graph*", "import-file*", "with-cleanup*",
 		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
-		"graph?*", "node?*", "qemu-vm-py*",
+		"graph?*", "node?*",
+		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Source("test.ent", fmt.Sprintf("(%s)", name))
@@ -853,5 +859,76 @@ func writeEnt(t *testing.T, dir, name, src string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestScriptPyDefineAndDefnode verifies a .ent file can define target-side
+// Python operators with py/define (including ::helper deps) and wrap them with
+// defnode + py-rpc, without leaking a namespace or a run-node method.
+func TestScriptPyDefineAndDefnode(t *testing.T) {
+	before := len(rt.AllNSes())
+	beforeMethods := runNodeMethodCount(t)
+
+	g, err := Source("py_user.ent", `
+(py/define (helper-op x)
+  (return (* x 2)))
+
+(py/define (main-op x)
+  (return (::helper-op x)))
+
+(defnode doubler [x]
+  (prepare [node] (assoc node :x x))
+  (run [ctx node]
+    (py-rpc ctx node #'main-op (get node :x x))))
+
+(doubler 21)
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Len() != 1 {
+		t.Fatalf("graph has %d nodes, want 1", g.Len())
+	}
+	if got := g.Nodes()[0].Data.ValueAt(vm.Keyword("x")); got != vm.MakeInt(21) {
+		t.Fatalf("prepared :x = %v, want 21", got)
+	}
+	if after := len(rt.AllNSes()); after > before {
+		t.Fatalf("namespace registry grew from %d to %d", before, after)
+	}
+	if after := runNodeMethodCount(t); after != beforeMethods {
+		t.Fatalf("run-node methods grew from %d to %d", beforeMethods, after)
+	}
+}
+
+// runNodeMethodCount returns the number of explicit ent.core/run-node methods.
+func runNodeMethodCount(t *testing.T) int {
+	t.Helper()
+	v := core.Namespace().LookupLocal(vm.Symbol("run-node"))
+	if v == nil {
+		t.Fatal("ent.core/run-node is not defined")
+	}
+	mm, ok := v.Root().(*vm.MultiFn)
+	if !ok {
+		t.Fatalf("ent.core/run-node root is %T", v.Root())
+	}
+	return mm.Methods().RawCount()
+}
+
+func TestNamespacesDoNotLeakWithPyDefineDefnode(t *testing.T) {
+	before := len(rt.AllNSes())
+	for i := 0; i < 25; i++ {
+		src := fmt.Sprintf(`
+(py/define (op-%d x) (return (* x 2)))
+(defnode node-%d [x]
+  (run [ctx node] (py-rpc ctx node #'op-%d x)))
+(node-%d %d)
+`, i, i, i, i, i)
+		if _, err := Source("leak.ent", src); err != nil {
+			t.Fatalf("load %d: %v", i, err)
+		}
+	}
+	after := len(rt.AllNSes())
+	if after > before {
+		t.Fatalf("namespace registry grew from %d to %d across loads", before, after)
 	}
 }

@@ -11,11 +11,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nooga/let-go/pkg/vm"
+
+	"ent/internal/pygen"
 )
 
-// qemuHarness loads qemu_vm.py into a namespace that has OPERATORS available
-// (exactly as internal/python/stub.py does) and calls one named function with
-// JSON-decoded arguments, printing the JSON result.
+// qemuHarness loads the pygen-transpiled qemu operators into a namespace that
+// has OPERATORS available (exactly as internal/python/stub.py does) and calls
+// one mangled function with JSON-decoded arguments, printing the JSON result.
 const qemuHarness = `import sys, json
 OPERATORS = {}
 g = {"OPERATORS": OPERATORS}
@@ -80,6 +84,7 @@ type qemuEnv struct {
 	t        *testing.T
 	harness  string
 	pyPath   string
+	fnNames  map[string]string
 	binDir   string
 	baseDir  string
 	cacheDir string
@@ -103,9 +108,34 @@ func newQemuEnv(t *testing.T) *qemuEnv {
 	writeShim(t, binDir, "ssh", shimSSH)
 	writeShim(t, binDir, "qemu-system-x86_64", shimQemu)
 
+	opVar := Namespace().LookupLocal(vm.Symbol("qemu-vm-op"))
+	if opVar == nil {
+		t.Fatal("ent.core/qemu-vm-op is not defined")
+	}
+	source, err := pygen.TranspileOp(opVar)
+	if err != nil {
+		t.Fatalf("transpiling qemu-vm-op: %v", err)
+	}
 	pyPath := filepath.Join(dir, "qemu_vm.py")
-	if err := os.WriteFile(pyPath, []byte(qemuVMPy), 0o644); err != nil {
+	if err := os.WriteFile(pyPath, []byte(source), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	fnNames := map[string]string{}
+	for pyName, lispName := range map[string]string{
+		"_ensure_seed":      "ensure-seed",
+		"_build_seed_iso":   "build-seed-iso",
+		"_resolve_image":    "resolve-image",
+		"_qemu_vm_operator": "qemu-vm-op",
+	} {
+		v := Namespace().LookupLocal(vm.Symbol(lispName))
+		if v == nil {
+			t.Fatalf("ent.core/%s is not defined", lispName)
+		}
+		name, err := pygen.OpName(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fnNames[pyName] = name
 	}
 	harness := filepath.Join(dir, "harness.py")
 	if err := os.WriteFile(harness, []byte(qemuHarness), 0o644); err != nil {
@@ -115,6 +145,7 @@ func newQemuEnv(t *testing.T) *qemuEnv {
 		t:        t,
 		harness:  harness,
 		pyPath:   pyPath,
+		fnNames:  fnNames,
 		binDir:   binDir,
 		baseDir:  filepath.Join(dir, "base"),
 		cacheDir: filepath.Join(dir, "cache"),
@@ -149,6 +180,9 @@ func (e *qemuEnv) cmdEnv() []string {
 // error.
 func (e *qemuEnv) call(fn string, args ...any) (string, string, error) {
 	e.t.Helper()
+	if mangled, ok := e.fnNames[fn]; ok {
+		fn = mangled
+	}
 	spec, err := json.Marshal(map[string]any{"fn": fn, "args": args})
 	if err != nil {
 		e.t.Fatal(err)

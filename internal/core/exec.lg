@@ -1,0 +1,42 @@
+;; ent.core/exec: run a shell command or argument vector on the target.
+;;
+;; Compiled into ent.core right after core.lg. `exec-op` is a pygen Python
+;; operator, transpiled and installed on demand by py-rpc; `exec` is a defnode
+;; that normalizes its argument at load time and dispatches to exec-op at run
+;; time. No raw Python lives in the Go core.
+
+(py/define ^:private (exec-op command)
+  {:imports [subprocess]}
+  (if (isinstance command str)
+    [(assign! args command)
+     (assign! use-shell true)]
+    [(assign! args (list command))
+     (assign! use-shell false)])
+  (assign! completed
+           (subprocess.run args
+                           :shell use-shell
+                           :capture-output true
+                           :text true
+                           :errors "replace"))
+  (return {"stdout" completed.stdout
+           "stderr" completed.stderr
+           "status" completed.returncode}))
+
+(defn- normalize-exec-cmd [cmd]
+  (if (string? cmd)
+    cmd
+    (if (sequential? cmd)
+      (let [argv (vec cmd)]
+        (when (zero? (count argv))
+          (throw (ex-info "exec: command sequence is empty" {})))
+        (ent-validate-argv argv)
+        argv)
+      (throw (ex-info (str "exec: argument is " (ent-type-name cmd)
+                           ", want a string or a sequential collection of strings")
+                      {})))))
+
+(defnode exec [cmd]
+  (prepare [node]
+    (assoc node :cmd (normalize-exec-cmd cmd)))
+  (run [ctx node]
+    (py-rpc ctx node #'exec-op (get node :cmd cmd))))

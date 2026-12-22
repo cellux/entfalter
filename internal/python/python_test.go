@@ -11,12 +11,13 @@ import (
 	"ent/internal/core"
 	"ent/internal/graph"
 	"ent/internal/protocol"
+	"ent/internal/pygen"
 	"ent/internal/python"
 )
 
 // TestPythonServerRoundTrip starts the stub locally (no ssh) and drives the
-// JSONL protocol against it, validating the stub, the bootstrap program, and
-// the wire format together.
+// JSONL protocol against it, installing the pygen-transpiled exec operator on
+// demand and validating the stub and the wire format together.
 func TestPythonServerRoundTrip(t *testing.T) {
 	bin, err := exec.LookPath("python3")
 	if err != nil {
@@ -43,23 +44,33 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	enc := json.NewEncoder(stdin)
 	dec := json.NewDecoder(stdout)
 
-	// The bootstrap request must be acknowledged (and return no result).
-	if err := enc.Encode(protocol.BootstrapRequest(python.Bootstrap())); err != nil {
+	execOp := core.Namespace().LookupLocal(vm.Symbol("exec-op"))
+	wireOp, err := pygen.OpName(execOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := pygen.TranspileOp(execOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The install eval request must be acknowledged (and return no result).
+	if err := enc.Encode(protocol.EvalRequest(1, source)); err != nil {
 		t.Fatal(err)
 	}
 	var resp protocol.Response
 	if err := dec.Decode(&resp); err != nil {
-		t.Fatalf("bootstrap decode: %v", err)
+		t.Fatalf("install decode: %v", err)
 	}
-	if resp.RequestID != protocol.BootstrapRequestID || resp.Error != nil || resp.Result != nil {
-		t.Fatalf("bootstrap response = %+v", resp)
+	if resp.RequestID != 1 || resp.Error != nil || resp.Result != nil {
+		t.Fatalf("install response = %+v", resp)
 	}
 
 	g := graph.New()
 	execNode := func(requestID int, args ...vm.Value) protocol.Response {
 		t.Helper()
 		node := g.Add(core.ExecVar(), args...)
-		req, err := protocol.NodeRequest(requestID, node, "exec", args...)
+		req, err := protocol.NodeRequest(requestID, node, wireOp, args...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,7 +90,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	}
 
 	t.Run("string command", func(t *testing.T) {
-		r := execNode(1, vm.String("printf shell"))
+		r := execNode(2, vm.String("printf shell"))
 		if r.Error != nil {
 			t.Fatalf("error = %+v", r.Error)
 		}
@@ -89,7 +100,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	})
 
 	t.Run("list command", func(t *testing.T) {
-		r := execNode(2, vm.NewArrayVector([]vm.Value{vm.String("/bin/sh"), vm.String("-c"), vm.String("printf list")}))
+		r := execNode(3, vm.NewArrayVector([]vm.Value{vm.String("/bin/sh"), vm.String("-c"), vm.String("printf list")}))
 		if r.Error != nil {
 			t.Fatalf("error = %+v", r.Error)
 		}
@@ -99,7 +110,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	})
 
 	t.Run("nonzero status is a result", func(t *testing.T) {
-		r := execNode(3, vm.String("exit 7"))
+		r := execNode(4, vm.String("exit 7"))
 		if r.Error != nil {
 			t.Fatalf("error = %+v", r.Error)
 		}
@@ -109,7 +120,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	})
 
 	t.Run("OSError is an error response", func(t *testing.T) {
-		r := execNode(4, vm.NewArrayVector([]vm.Value{vm.String("/nonexistent/ent-test-binary")}))
+		r := execNode(5, vm.NewArrayVector([]vm.Value{vm.String("/nonexistent/ent-test-binary")}))
 		if r.Result != nil {
 			t.Fatalf("result = %+v, want nil", r.Result)
 		}

@@ -13,7 +13,9 @@ import (
 	"ent/internal/core"
 	"ent/internal/engine"
 	"ent/internal/graph"
+	"ent/internal/load"
 	"ent/internal/protocol"
+	"ent/internal/pygen"
 	"ent/internal/python"
 )
 
@@ -108,24 +110,34 @@ func TestStartRoundTripAndInheritedEnvironment(t *testing.T) {
 		}
 	}()
 
-	if err := r.Send(protocol.BootstrapRequest(python.Bootstrap())); err != nil {
+	execOp := core.Namespace().LookupLocal(vm.Symbol("exec-op"))
+	wireOp, err := pygen.OpName(execOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := pygen.TranspileOp(execOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Send(protocol.EvalRequest(1, source)); err != nil {
 		t.Fatal(err)
 	}
 	line, err := r.Receive()
 	if err != nil {
-		t.Fatalf("bootstrap receive: %v", err)
+		t.Fatalf("install receive: %v", err)
 	}
 	var ack protocol.Response
 	if err := json.Unmarshal(bytes.TrimSpace(line), &ack); err != nil {
-		t.Fatalf("bootstrap decode: %v", err)
+		t.Fatalf("install decode: %v", err)
 	}
-	if ack.RequestID != protocol.BootstrapRequestID || ack.Error != nil || ack.Result != nil {
-		t.Fatalf("bootstrap response = %+v", ack)
+	if ack.RequestID != 1 || ack.Error != nil || ack.Result != nil {
+		t.Fatalf("install response = %+v", ack)
 	}
 
 	g := graph.New()
 	node := g.Add(core.ExecVar(), vm.String(`printf '%s' "$ENT_LOCAL_EXECUTOR_TEST"`))
-	req, err := protocol.NodeRequest(1, node, "exec", node.Args...)
+	req, err := protocol.NodeRequest(2, node, wireOp, node.Args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,5 +184,45 @@ func TestEngineRunOverLocalSession(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"stdout":"local"`) {
 		t.Fatalf("stdout = %q, want the forwarded node response", out.String())
+	}
+}
+
+// TestUserEntPyNodeOverLocalSession loads a user .ent file that defines a
+// target-side operator with py/define (plus a ::helper dependency) and wraps it
+// with defnode + py-rpc, then executes it against a real python3 process.
+func TestUserEntPyNodeOverLocalSession(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not available")
+	}
+	g, err := load.Source("py_user.ent", `
+(py/define (double-op x)
+  {:imports [os]}
+  (return (* x 2)))
+
+(py/define (main-op x)
+  (return {"value" (::double-op x) "cwd" (os.getcwd)}))
+
+(defnode doubler [x]
+  (prepare [node] (assoc node :x x))
+  (run [ctx node]
+    (py-rpc ctx node #'main-op (get node :x x))))
+
+(doubler 21)
+`)
+	if err != nil {
+		t.Fatalf("load.Source: %v", err)
+	}
+	var out bytes.Buffer
+	err = engine.Run(func() (engine.Session, error) {
+		return Start(python.Stub())
+	}, g, engine.NewJSONLReporter(&out))
+	if err != nil {
+		t.Fatalf("engine.Run: %v", err)
+	}
+	if !strings.Contains(out.String(), `"value":42`) {
+		t.Fatalf("output = %q, want the op result", out.String())
+	}
+	if !strings.Contains(out.String(), `"cwd":`) {
+		t.Fatalf("output = %q, want the hoisted os import to have worked", out.String())
 	}
 }

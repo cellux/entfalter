@@ -1,0 +1,91 @@
+;; Public ent.pygen surface, ported from omkamra.pygen.core with:
+;;   * metadata-aware (`^:private`) py/define heads in all three positions,
+;;   * ent.pygen/transpile-op for on-demand operator compilation.
+;;
+;; Compiled into the ent.pygen namespace by pygen.go, which wires the
+;; emit/linker/parser aliases first.
+
+(defn- split-meta-and-body [body]
+  (if (and (seq body) (map? (first body)))
+    [(first body) (rest body)]
+    [nil body]))
+
+(defmacro function [params & body]
+  (let [[meta-map function-body] (split-meta-and-body body)]
+    `{:pygen/kind :function
+      :params '~params
+      :meta '~meta-map
+      :body '~function-body}))
+
+(defmacro value [expr]
+  `{:pygen/kind :value
+    :expr '~expr})
+
+(defn- unwrap-with-meta [form]
+  (if (and (seq? form)
+           (= 'with-meta (first form))
+           (= 3 (count form)))
+    (let [[inner inner-meta] (unwrap-with-meta (second form))]
+      [inner (merge inner-meta (nth form 2))])
+    [form nil]))
+
+(defn- name-form [sym meta]
+  (if (seq meta)
+    (list 'with-meta sym meta)
+    sym))
+
+(defmacro define [head & body]
+  (let [[head outer-meta] (unwrap-with-meta head)]
+    (cond
+      (symbol? head)
+      (do
+        (when-not (= 1 (count body))
+          (throw (ex-info "py/define value form expects exactly one expression"
+                          {:form &form :head head :body body})))
+        `(def ~(name-form head outer-meta) (value ~(first body))))
+
+      (seq? head)
+      (let [[fname inner-meta] (unwrap-with-meta (first head))
+            params (vec (rest head))
+            merged-meta (merge inner-meta outer-meta)]
+        (when-not (symbol? fname)
+          (throw (ex-info "py/define function name must be a simple symbol"
+                          {:form &form :head head :name fname})))
+        (when (empty? body)
+          (throw (ex-info "py/define function form expects at least one body form"
+                          {:form &form :head head :body body})))
+        `(def ~(name-form fname merged-meta) (function ~params ~@body)))
+
+      :else
+      (throw (ex-info "py/define expects either (py/define name expr) or (py/define (name args...) body...)"
+                      {:form &form :head head :body body})))))
+
+(defn- module-forms? [x]
+  (and (sequential? x)
+       (every? seq? x)))
+
+(defn- as-module [x]
+  (let [parsed-input (if (module-forms? x)
+                       (linker/link-module-forms x)
+                       x)
+        parsed (if (and (map? parsed-input) (:type parsed-input))
+                 parsed-input
+                 (parser/parse parsed-input))]
+    (if (= :module (:type parsed))
+      parsed
+      (throw (ex-info "transpile expects top-level module forms or a module AST"
+                      {:input x :parsed-input parsed-input :parsed parsed})))))
+
+(defn transpile [x]
+  (emit/emit-module (as-module x)))
+
+(defn op-name [op-var]
+  (linker/op-name op-var))
+
+(defn transpile-op [op-var]
+  (let [wire-op (linker/op-name op-var)
+        forms (linker/link-op-var op-var)
+        register-form (list 'assign!
+                            (list 'py-at 'OPERATORS wire-op)
+                            (symbol wire-op))]
+    (emit/emit-module (parser/parse (conj forms register-form)))))

@@ -1,0 +1,248 @@
+;; Dependency linker, ported from omkamra.pygen.linker.
+;;
+;; Compiled into ent.pygen.linker by pygen.go, which wires the `str`/`hash`
+;; aliases and installs three Go natives:
+;;   (var-ns* v)               -> the var's namespace name
+;;   (var-name* v)             -> the var's unqualified name
+;;   (resolve-dep-var* o kw)   -> the *vm.Var for a ::dep keyword, or nil
+;;
+;; The Go natives let `::dep` resolution keep working after internal/load has
+;; removed an ent.scripts.<NAME> namespace from the global registry: a var
+;; keeps a direct *vm.Namespace pointer (NSRef) for as long as it is reachable,
+;; so resolving relative to the origin var's namespace still finds its local
+;; siblings.
+
+(defn- dependency-keyword? [x]
+  (and (keyword? x)
+       (some? (namespace x))))
+
+(defn- resolve-dependency-var [origin kw]
+  (let [v (resolve-dep-var* origin kw)]
+    (when-not (var? v)
+      (throw (ex-info "unable to resolve dependency keyword to a var"
+                      {:keyword kw})))
+    v))
+
+(defn- py-node-from-var [v]
+  (let [value (var-get v)
+        kind (:pygen/kind value)]
+    (when-not (map? value)
+      (throw (ex-info "linked var must hold a py node map"
+                      {:var v :value value})))
+    (when-not (contains? #{:function :value} kind)
+      (throw (ex-info "linked var must declare :pygen/kind as :function or :value"
+                      {:var v :value value :kind kind})))
+    value))
+
+(defn- collect-dependency-keywords [form]
+  (letfn [(walk [x [seen ordered]]
+            (cond
+              (dependency-keyword? x)
+              (if (contains? seen x)
+                [seen ordered]
+                [(conj seen x) (conj ordered x)])
+
+              (seq? x)
+              (reduce (fn [acc item] (walk item acc))
+                      [seen ordered]
+                      x)
+
+              (vector? x)
+              (reduce (fn [acc item] (walk item acc))
+                      [seen ordered]
+                      x)
+
+              (map? x)
+              (reduce (fn [acc [k v]]
+                        (let [acc' (walk k acc)]
+                          (walk v acc')))
+                      [seen ordered]
+                      x)
+
+              (set? x)
+              (reduce (fn [acc item] (walk item acc))
+                      [seen ordered]
+                      x)
+
+              :else
+              [seen ordered]))]
+    (second (walk form [#{} []]))))
+
+(defn- node-dependency-vars [origin node]
+  (let [kind (:pygen/kind node)
+        forms (case kind
+                :function (cons (:params node) (:body node))
+                :value [(:expr node)]
+                (throw (ex-info "unsupported py node kind"
+                                {:node node :kind kind})))]
+    (mapv #(resolve-dependency-var origin %)
+          (mapcat collect-dependency-keywords forms))))
+
+(defn- parse-from-import-spec [module aliases node]
+  (when-not (symbol? module)
+    (throw (ex-info "py function metadata :from import module must be a symbol"
+                    {:node node :module module})))
+  (when (empty? aliases)
+    (throw (ex-info "py function metadata :from import requires at least one name"
+                    {:node node :module module})))
+  (mapv (fn [alias]
+          (cond
+            (symbol? alias)
+            {:form (list 'from module 'import alias)
+             :key [:from module alias nil]}
+
+            (and (vector? alias)
+                 (= 2 (count alias))
+                 (every? symbol? alias))
+            (let [[name asname] alias]
+              {:form (list 'from module 'import [name asname])
+               :key [:from module name asname]})
+
+            :else
+            (throw (ex-info "py function metadata :from import names must be symbols or [name asname]"
+                            {:node node :module module :alias alias}))))
+        aliases))
+
+(defn- parse-import-spec [spec node]
+  (cond
+    (symbol? spec)
+    [{:form (list 'import spec)
+      :key [:import spec]}]
+
+    (and (vector? spec)
+         (= 2 (count spec))
+         (every? symbol? spec))
+    (let [[module asname] spec]
+      [{:form (list 'import [module asname])
+        :key [:import-as module asname]}])
+
+    (and (vector? spec)
+         (>= (count spec) 2)
+         (= :from (first spec)))
+    (parse-from-import-spec (second spec) (vec (drop 2 spec)) node)
+
+    :else
+    (throw (ex-info "py function metadata :imports entries must be symbols, [module asname], or [:from module name ...]"
+                    {:node node :import spec}))))
+
+(defn- node-import-specs [node]
+  (if (not= :function (:pygen/kind node))
+    []
+    (let [meta-map (:meta node)]
+      (when (and (some? meta-map) (not (map? meta-map)))
+        (throw (ex-info "py function metadata must be a map"
+                        {:node node :meta meta-map})))
+      (let [imports (:imports meta-map)]
+        (when (and (some? imports) (not (sequential? imports)))
+          (throw (ex-info "py function metadata :imports must be sequential"
+                          {:node node :imports imports})))
+        (vec (mapcat #(parse-import-spec % node) imports))))))
+
+(defn- sanitize-ident-fragment [s]
+  (str/replace s #"[.\-]" "_"))
+
+(defn- short-var-hash [v]
+  (subs (hash/sha1 (str (var-ns* v) "/" (var-name* v))) 0 8))
+
+(defn- emitted-symbol [v]
+  (symbol (str (sanitize-ident-fragment (var-name* v))
+               "__"
+               (short-var-hash v))))
+
+(defn- dependency-symbol [origin kw]
+  (let [v (resolve-dependency-var origin kw)]
+    (py-node-from-var v)
+    (emitted-symbol v)))
+
+(defn- rewrite-dependency-references [origin form]
+  (cond
+    (dependency-keyword? form)
+    (dependency-symbol origin form)
+
+    (seq? form)
+    (map #(rewrite-dependency-references origin %) form)
+
+    (vector? form)
+    (mapv #(rewrite-dependency-references origin %) form)
+
+    (map? form)
+    (into (empty form)
+          (map (fn [[k v]]
+                 [(rewrite-dependency-references origin k)
+                  (rewrite-dependency-references origin v)]))
+          form)
+
+    (set? form)
+    (into #{} (map #(rewrite-dependency-references origin %) form))
+
+    :else
+    form))
+
+(defn- linked-form [v node]
+  (let [kind (:pygen/kind node)
+        self-sym (emitted-symbol v)]
+    (case kind
+      :function (let [params (rewrite-dependency-references v (:params node))
+                      body (map #(rewrite-dependency-references v %) (:body node))]
+                  (list* 'def self-sym params body))
+      :value (list 'assign! self-sym
+                   (rewrite-dependency-references v (:expr node)))
+      (throw (ex-info "unsupported py node kind"
+                      {:var v :node node :kind kind})))))
+
+(defn- link-roots [f]
+  (let [visited (atom #{})
+        visiting (atom #{})
+        import-seen (atom #{})
+        imports-out (atom [])
+        out (atom [])]
+    (letfn [(emit-var! [v]
+              (cond
+                (contains? @visited v) nil
+                (contains? @visiting v) nil
+                :else
+                (do
+                  (swap! visiting conj v)
+                  (let [node (py-node-from-var v)]
+                    (doseq [dep-var (node-dependency-vars v node)]
+                      (emit-var! dep-var))
+                    (doseq [{:keys [form key]} (node-import-specs node)]
+                      (when-not (contains? @import-seen key)
+                        (swap! import-seen conj key)
+                        (swap! imports-out conj form)))
+                    (swap! out conj (linked-form v node)))
+                  (swap! visiting disj v)
+                  (swap! visited conj v))))]
+      (f emit-var! out)
+      (into [] (concat @imports-out @out)))))
+
+(defn- py-function-from-var [v]
+  (let [node (py-node-from-var v)]
+    (when-not (= :function (:pygen/kind node))
+      (throw (ex-info "operator var must hold a :pygen/kind :function map"
+                      {:var v :kind (:pygen/kind node)})))
+    node))
+
+(defn op-name [v]
+  (when-not (var? v)
+    (throw (ex-info "op-name expects a var" {:var v})))
+  (py-function-from-var v)
+  (str (emitted-symbol v)))
+
+(defn link-op-var [v]
+  (when-not (var? v)
+    (throw (ex-info "link-op-var expects a var" {:var v})))
+  (py-function-from-var v)
+  (link-roots (fn [emit-var! _out]
+                (emit-var! v))))
+
+(defn link-module-forms [forms]
+  (when-not (and (sequential? forms)
+                 (every? seq? forms))
+    (throw (ex-info "link-module-forms expects a sequence of top-level forms"
+                    {:forms forms})))
+  (link-roots (fn [emit-var! out]
+                (doseq [form forms]
+                  (doseq [kw (collect-dependency-keywords form)]
+                    (emit-var! (resolve-dependency-var nil kw)))
+                  (swap! out conj (rewrite-dependency-references nil form))))))

@@ -11,6 +11,7 @@ import (
 	"github.com/nooga/let-go/pkg/vm"
 
 	"ent/internal/graph"
+	"ent/internal/pygen"
 )
 
 // primFn returns the root Fn of a private ent.core var.
@@ -46,6 +47,7 @@ type fakeContext struct {
 	err   error
 
 	ensured   []string
+	loadedOps map[string]bool
 	reported  []reportCall
 	subGraphs []*graph.Graph
 	runOn     []*graph.Node
@@ -73,6 +75,10 @@ func (c *fakeContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Valu
 func (c *fakeContext) EnsurePythonOp(name, source string) error {
 	c.ensured = append(c.ensured, name)
 	return c.ensureErr
+}
+
+func (c *fakeContext) HasPythonOp(name string) bool {
+	return c.loadedOps[name]
 }
 
 func (c *fakeContext) ReportNode(node *graph.Node, result any) error {
@@ -132,7 +138,7 @@ func TestExecVarIdentity(t *testing.T) {
 
 func TestPublicAndPrivateVars(t *testing.T) {
 	pub := Namespace().PublicVars()
-	want := []string{"exec", "graph", "import", "with-cleanup", "run", "qemu-vm"}
+	want := []string{"exec", "graph", "import", "with-cleanup", "run", "qemu-vm", "defnode", "py-rpc"}
 	if len(pub) != len(want) {
 		t.Fatalf("ent.core has %d public vars (%v), want %v", len(pub), keys(pub), want)
 	}
@@ -146,7 +152,8 @@ func TestPublicAndPrivateVars(t *testing.T) {
 		"add-node*", "node-op*", "node-args*", "rpc*",
 		"active-base-dir*", "with-graph*", "import-file*", "with-cleanup*",
 		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
-		"graph?*", "node?*", "qemu-vm-py*", "run-node",
+		"graph?*", "node?*", "run-node",
+		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
 	}
 	for _, name := range priv {
 		v := Namespace().LookupLocal(vm.Symbol(name))
@@ -285,9 +292,17 @@ func TestRunNodeDispatchesExec(t *testing.T) {
 	if len(ctx.calls) != 1 {
 		t.Fatalf("RPC called %d times, want 1", len(ctx.calls))
 	}
+	execOp := Namespace().LookupLocal(vm.Symbol("exec-op"))
+	wantOp, err := pygen.OpName(execOp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ctx.ensured) != 1 || ctx.ensured[0] != wantOp {
+		t.Errorf("EnsurePythonOp calls = %v, want [%s]", ctx.ensured, wantOp)
+	}
 	call := ctx.calls[0]
-	if call.op != "exec" {
-		t.Errorf("wire op = %q, want exec", call.op)
+	if call.op != wantOp {
+		t.Errorf("wire op = %q, want %s", call.op, wantOp)
 	}
 	if call.node != node {
 		t.Errorf("RPC node = %p, want %p", call.node, node)
@@ -909,9 +924,9 @@ func TestQemuVMValidation(t *testing.T) {
 		if node.Op.VarName() != "qemu-vm" {
 			t.Fatalf("op = %s", node.Op.VarName())
 		}
-		m, ok := asMapLike(node.Args[0])
+		m, ok := asMapLike(node.Data.ValueAt(vm.Keyword("cfg")))
 		if !ok {
-			t.Fatalf("normalized config = %T", node.Args[0])
+			t.Fatalf("normalized config = %T", node.Data.ValueAt(vm.Keyword("cfg")))
 		}
 		want := map[string]any{
 			"name": "vm1", "state": "running", "image": "http://example.com/x.qcow2",
@@ -977,6 +992,11 @@ func TestQemuVMDefmethodInstallsOperatorAndRegistersTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	qemuOp := Namespace().LookupLocal(vm.Symbol("qemu-vm-op"))
+	wantOp, err := pygen.OpName(qemuOp)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, state := range []string{"running", "stopped", "absent"} {
 		t.Run(state, func(t *testing.T) {
@@ -990,11 +1010,11 @@ func TestQemuVMDefmethodInstallsOperatorAndRegistersTarget(t *testing.T) {
 			if err := RunNode(ctx, node); err != nil {
 				t.Fatalf("RunNode: %v", err)
 			}
-			if len(ctx.ensured) != 1 || ctx.ensured[0] != "qemu_vm" {
-				t.Fatalf("EnsurePythonOp calls = %v, want [qemu_vm]", ctx.ensured)
+			if len(ctx.ensured) != 1 || ctx.ensured[0] != wantOp {
+				t.Fatalf("EnsurePythonOp calls = %v, want [%s]", ctx.ensured, wantOp)
 			}
-			if len(ctx.calls) != 1 || ctx.calls[0].op != "qemu_vm" {
-				t.Fatalf("RPC calls = %+v, want one qemu_vm call", ctx.calls)
+			if len(ctx.calls) != 1 || ctx.calls[0].op != wantOp {
+				t.Fatalf("RPC calls = %+v, want one %s call", ctx.calls, wantOp)
 			}
 			target, registered := ctx.targets[node]
 			if wantRegistered := state == "running"; registered != wantRegistered {

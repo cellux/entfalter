@@ -254,3 +254,71 @@ func assertNoQemuProcess(t *testing.T, name string) {
 		}
 	}
 }
+
+// pyNodeDriverTemplate runs a user-defined pygen operator + defnode node
+// against a real QEMU VM over SSH: the doubler node's run clause transpiles and
+// installs main-op (and its ::double-op dependency) into the target session on
+// demand, then invokes it.
+const pyNodeDriverTemplate = `(py/define (double-op x)
+  (return (* x 2)))
+
+(py/define (main-op x)
+  {:imports [os]}
+  (return {"value" (::double-op x) "host" (. (os.uname) nodename)}))
+
+(defnode doubler [x]
+  (prepare [node]
+    (assoc node :x x))
+  (run [ctx node]
+    (py-rpc ctx node #'main-op (get node :x x))))
+
+(let [cfg {:name "test-py-node"
+           :image %q
+           :cache-dir "../.cache/images"
+           :state-dir "../.cache/vms"}]
+  (with-cleanup
+    (let [vm (qemu-vm cfg)]
+      (run vm (graph (doubler 21))))
+    (qemu-vm (assoc cfg :state :absent))))
+`
+
+func TestQemuUserPyNodeEndToEnd(t *testing.T) {
+	_, src := qemuImageSource(t)
+	image := qemuImage(t, src)
+
+	g, err := load.Source("examples/qemu_py_node_test.ent", fmt.Sprintf(pyNodeDriverTemplate, image))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	out, runErr := runGraph(t, g)
+	if runErr != nil {
+		t.Fatalf("run failed: %v\noutput:\n%s", runErr, out)
+	}
+	records := parseRecords(t, out)
+
+	if !hasState(records, "running", true) {
+		t.Fatalf("no changed:true running record in:\n%s", out)
+	}
+	if !hasState(records, "absent", true) {
+		t.Fatalf("no changed:true absent record in:\n%s", out)
+	}
+
+	var gotValue bool
+	for _, rec := range records {
+		if _, ok := rec["target"]; !ok {
+			continue
+		}
+		if resultMap(t, rec)["value"] == float64(42) {
+			gotValue = true
+		}
+	}
+	if !gotValue {
+		t.Fatalf("no target-attributed value:42 record in:\n%s", out)
+	}
+
+	assertNoQemuProcess(t, "test-py-node")
+	if _, err := os.Stat(filepath.Join(".cache", "vms", "test-py-node")); !os.IsNotExist(err) {
+		t.Fatalf("VM directory was not removed: %v", err)
+	}
+}

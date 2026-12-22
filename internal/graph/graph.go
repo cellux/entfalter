@@ -22,6 +22,10 @@ type Node struct {
 	Name string
 	Op   *vm.Var
 	Args []vm.Value
+	// Data is immutable key-value data attached to a node, typically by a
+	// defnode `prepare` clause. It is never nil for a registered node; a
+	// zero-Data node is treated as an empty map.
+	Data *vm.PersistentMap
 }
 
 // Graph is an ordered list of nodes. The first node has no predecessor; each
@@ -33,6 +37,46 @@ type Graph struct {
 // New returns an empty graph.
 func New() *Graph { return &Graph{} }
 
+// NewNode constructs an unregistered draft node. Its ID is 0 until it is
+// appended to a graph. NewNode is the constructor defnode's make-node* uses; it
+// never mutates a graph.
+func NewNode(op *vm.Var, args ...vm.Value) *Node {
+	return &Node{
+		Op:   op,
+		Args: append([]vm.Value(nil), args...),
+		Data: vm.EmptyPersistentMap,
+	}
+}
+
+// Append registers a draft node (ID 0) in the graph, assigning it the next ID.
+// It rejects nil nodes, nodes without an operator, and already-registered
+// nodes, so a broken `prepare` can never double-register a node. The node's args
+// slice is copied and its Data map is preserved by reference (it is immutable).
+func (g *Graph) Append(n *Node) (*Node, error) {
+	if n == nil {
+		return nil, fmt.Errorf("graph: node is nil")
+	}
+	if n.Op == nil {
+		return nil, fmt.Errorf("graph: node has no operator")
+	}
+	if n.ID != 0 {
+		return nil, fmt.Errorf("graph: node %d is already registered", n.ID)
+	}
+	data := n.Data
+	if data == nil {
+		data = vm.EmptyPersistentMap
+	}
+	registered := &Node{
+		ID:   len(g.nodes) + 1,
+		Name: n.Name,
+		Op:   n.Op,
+		Args: append([]vm.Value(nil), n.Args...),
+		Data: data,
+	}
+	g.nodes = append(g.nodes, registered)
+	return registered, nil
+}
+
 // Add appends a node with the given operator var and arguments, returning it.
 // The first node gets ID 1. The args slice is copied so later mutation of the
 // caller's slice cannot alter the stored node.
@@ -41,6 +85,7 @@ func (g *Graph) Add(op *vm.Var, args ...vm.Value) *Node {
 		ID:   len(g.nodes) + 1,
 		Op:   op,
 		Args: append([]vm.Value(nil), args...),
+		Data: vm.EmptyPersistentMap,
 	}
 	g.nodes = append(g.nodes, node)
 	return node
@@ -160,6 +205,54 @@ func (v *nodeValue) Hash() uint32       { return uint32(v.node.ID) }
 func (v *nodeValue) Equals(other vm.Value) bool {
 	o, ok := other.(*nodeValue)
 	return ok && o.node == v.node
+}
+
+// nodeData returns the node's data map, treating a nil map as empty.
+func (v *nodeValue) nodeData() *vm.PersistentMap {
+	if v.node.Data == nil {
+		return vm.EmptyPersistentMap
+	}
+	return v.node.Data
+}
+
+// ValueAt implements vm.Lookup, backing (get node k).
+func (v *nodeValue) ValueAt(k vm.Value) vm.Value {
+	return v.ValueAtOr(k, vm.NIL)
+}
+
+// ValueAtOr implements vm.Lookup, backing (get node k default).
+func (v *nodeValue) ValueAtOr(k vm.Value, dflt vm.Value) vm.Value {
+	return v.nodeData().ValueAtOr(k, dflt)
+}
+
+// ValueAtKeyword implements vm.KeywordLookup, the fast path for (:k node).
+func (v *nodeValue) ValueAtKeyword(k vm.Keyword) vm.Value {
+	return v.ValueAtKeywordOr(k, vm.NIL)
+}
+
+// ValueAtKeywordOr implements vm.KeywordLookup for (:k node default).
+func (v *nodeValue) ValueAtKeywordOr(k vm.Keyword, dflt vm.Value) vm.Value {
+	return v.nodeData().ValueAtKeywordOr(k, dflt)
+}
+
+// Contains implements vm.Keyed, backing (contains? node k).
+func (v *nodeValue) Contains(k vm.Value) vm.Boolean {
+	return v.nodeData().Contains(k)
+}
+
+// Assoc implements vm.Associative. It returns a new ent.node wrapping a
+// shallow-copied node with an updated data map; the receiver is never mutated.
+func (v *nodeValue) Assoc(k, val vm.Value) vm.Associative {
+	copy := *v.node
+	copy.Data = v.nodeData().Assoc(k, val).(*vm.PersistentMap)
+	return &nodeValue{node: &copy}
+}
+
+// Dissoc implements vm.Associative with the same copy-on-write discipline.
+func (v *nodeValue) Dissoc(k vm.Value) vm.Associative {
+	copy := *v.node
+	copy.Data = v.nodeData().Dissoc(k).(*vm.PersistentMap)
+	return &nodeValue{node: &copy}
 }
 
 // entNodeType is the ValueType of nodeValue. It exists so error messages and

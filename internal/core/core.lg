@@ -17,30 +17,140 @@
                           {})))
         (recur (inc i))))))
 
-(defn exec [cmd]
-  (if (string? cmd)
-    (add-node* #'exec cmd)
-    (if (sequential? cmd)
-      (let [argv (vec cmd)]
-        (when (zero? (count argv))
-          (throw (ex-info "exec: command sequence is empty" {})))
-        (ent-validate-argv argv)
-        (add-node* #'exec argv))
-      (throw (ex-info (str "exec: argument is " (ent-type-name cmd)
-                           ", want a string or a sequential collection of strings")
-                      {})))))
-
 ;; run-node dispatches on the node's operator var. The attr-map form (rather
 ;; than ^:private run-node) is deliberate: let-go v1.13.0's defmulti macro calls
 ;; (str name) before unwrapping with-meta, which would otherwise corrupt
 ;; MultiFn.name.
 (defmulti run-node {:private true} (fn [ctx node] (node-op* node)))
 
-(defmethod run-node #'exec [ctx node]
-  (let [args (node-args* node)]
-    (when-not (= 1 (count args))
-      (throw (ex-info (str "exec: expected 1 argument, got " (count args)) {})))
-    (rpc* ctx node "exec" (first args))))
+;; ---------------------------------------------------------------------------
+;; defnode: a deftype-style macro that creates a node constructor plus a
+;; var-attached run handler. `run-node`'s :default method dispatches to the
+;; handler stored on the operator var, so repeated .ent loads never add methods
+;; to the global multimethod.
+
+(defn- defnode-name [name]
+  (let [bare (if (and (seq? name)
+                      (= 'with-meta (first name))
+                      (= 3 (count name)))
+               (second name)
+               name)]
+    (when-not (simple-symbol? bare)
+      (throw (ex-info "defnode name must be a simple symbol" {:name name})))
+    bare))
+
+(defn- defnode-params [params]
+  (when-not (vector? params)
+    (throw (ex-info "defnode params must be a vector" {:params params})))
+  (when-not (every? simple-symbol? params)
+    (throw (ex-info "defnode params must all be simple symbols" {:params params})))
+  (when (some #(= '& %) params)
+    (throw (ex-info "defnode does not support & rest params in this milestone"
+                    {:params params})))
+  (when-not (= (count params) (count (distinct params)))
+    (throw (ex-info "defnode params must not contain duplicates" {:params params})))
+  params)
+
+(defn- defnode-split-clauses [clauses]
+  (loop [remaining clauses
+         prepare nil
+         run nil]
+    (if (empty? remaining)
+      [prepare run]
+      (let [clause (first remaining)]
+        (when-not (seq? clause)
+          (throw (ex-info "defnode clauses must be lists" {:clause clause})))
+        (case (first clause)
+          prepare (do
+                    (when prepare
+                      (throw (ex-info "defnode may contain at most one prepare clause"
+                                      {:clause clause})))
+                    (recur (rest remaining) clause run))
+          run (do
+                (when run
+                  (throw (ex-info "defnode may contain at most one run clause"
+                                  {:clause clause})))
+                (recur (rest remaining) prepare clause))
+          (throw (ex-info "unknown defnode clause"
+                          {:clause clause :head (first clause)})))))))
+
+(defn- defnode-clause-parts [kind clause arity]
+  (let [binders (first (rest clause))
+        body (rest (rest clause))]
+    (when-not (vector? binders)
+      (throw (ex-info (str "defnode " kind " expects a binding vector")
+                      {:clause clause})))
+    (when-not (= arity (count binders))
+      (throw (ex-info (str "defnode " kind " expects " arity " binder(s)")
+                      {:clause clause :binders binders})))
+    (when-not (every? simple-symbol? binders)
+      (throw (ex-info (str "defnode " kind " binders must be simple symbols")
+                      {:clause clause :binders binders})))
+    (when (empty? body)
+      (throw (ex-info (str "defnode " kind " expects a non-empty body")
+                      {:clause clause})))
+    [binders body]))
+
+(defn- defnode-check-binder [sym params kind]
+  (when (and (not= '_ sym) (some #(= sym %) params))
+    (throw (ex-info (str "defnode " kind " binder collides with a header parameter")
+                    {:binder sym :params params}))))
+
+(defmacro defnode [name params & clauses]
+  (let [bare-sym (defnode-name name)
+        params (defnode-params params)
+        [prepare-clause run-clause] (defnode-split-clauses clauses)
+        _ (when-not run-clause
+            (throw (ex-info "defnode requires exactly one run clause" {:name name})))
+        [run-binders run-body] (defnode-clause-parts "run" run-clause 2)
+        ctx-sym (first run-binders)
+        node-sym (second run-binders)
+        _ (defnode-check-binder ctx-sym params "run")
+        _ (defnode-check-binder node-sym params "run")
+        _ (when (and (not= '_ ctx-sym) (not= '_ node-sym) (= ctx-sym node-sym))
+            (throw (ex-info "defnode run binders must be distinct" {:binders run-binders})))
+        draft-sym (gensym "draft")
+        prepared-sym (gensym "prepared")
+        args-sym (gensym "args")
+        n (count params)
+        prepared-expr (if prepare-clause
+                        (let [[prepare-binders prepare-body] (defnode-clause-parts "prepare" prepare-clause 1)
+                              binder (first prepare-binders)]
+                          (defnode-check-binder binder params "prepare")
+                          `(let [~binder ~draft-sym] ~@prepare-body))
+                        draft-sym)
+        ctor `(let [~draft-sym ((var ent.core/make-node*) (var ~bare-sym) ~@params)
+                    ~prepared-sym ~prepared-expr]
+                ((var ent.core/commit-node*) (var ~bare-sym) ~prepared-sym))
+        run-fn `(fn [~ctx-sym ~node-sym]
+                  (let [~args-sym ((var ent.core/node-args*) ~node-sym)]
+                    (when-not (= ~n (count ~args-sym))
+                      (throw (ex-info (str ~(str bare-sym) ": expected " ~n
+                                           ~(if (= n 1) " argument, got " " arguments, got ")
+                                           (count ~args-sym))
+                                      {})))
+                    (let [~@(mapcat (fn [i p] [p `(nth ~args-sym ~i)]) (range n) params)]
+                      ~@run-body)))]
+    `(do
+       (defn ~name [~@params] ~ctor)
+       ((var ent.core/attach-node-run*) (var ~bare-sym) ~run-fn)
+       (var ~bare-sym))))
+
+;; py-rpc compiles op-var (and its transitive ::dep closure) only when the wire
+;; operator is not already installed in the current session, then invokes it.
+(defn py-rpc [ctx node op-var & args]
+  (let [wire-op (py/op-name op-var)]
+    (when-not (has-python-op?* ctx wire-op)
+      (ensure-python-op* ctx wire-op (py/transpile-op op-var)))
+    (apply rpc* ctx node wire-op args)))
+
+(defmethod run-node :default [ctx node]
+  (let [op (node-op* node)
+        run-fn (lookup-node-run* op)]
+    (if run-fn
+      (run-fn ctx node)
+      (throw (ex-info (str "no method in multimethod 'run-node' for dispatch value: " op)
+                      {})))))
 
 ;; ---------------------------------------------------------------------------
 ;; Graph composition, cleanup, and remote execution.

@@ -190,7 +190,6 @@ func newExecContext(open SessionFactory, s Session, reporter Reporter) *execCont
 		open:      open,
 		session:   s,
 		reporter:  reporter,
-		requestID: protocol.BootstrapRequestID,
 		loadedOps: make(map[string]bool),
 		targets:   make(map[*graph.Node]core.Target),
 	}
@@ -201,13 +200,12 @@ func newExecContext(open SessionFactory, s Session, reporter Reporter) *execCont
 // operators drive all execution through the opaque context handed to
 // ent.core/run-node methods.
 type execContext struct {
-	open         SessionFactory
-	session      Session
-	bootstrapped bool
-	reporter     Reporter
-	requestID    int
-	loadedOps    map[string]bool
-	targets      map[*graph.Node]core.Target
+	open      SessionFactory
+	session   Session
+	reporter  Reporter
+	requestID int
+	loadedOps map[string]bool
+	targets   map[*graph.Node]core.Target
 }
 
 // run dispatches each node through ent.core/run-node strictly one at a time.
@@ -223,8 +221,9 @@ func (c *execContext) run(g *graph.Graph) error {
 	return nil
 }
 
-// ensureSession opens the session (at most once) and bootstraps it (at most
-// once). Neither happens until a node actually needs the transport.
+// ensureSession opens the session at most once. It does not happen until a
+// node actually needs the transport; there is no bootstrap round-trip, every
+// Python operator is installed lazily by py-rpc.
 func (c *execContext) ensureSession() error {
 	if c.session == nil {
 		if c.open == nil {
@@ -235,12 +234,6 @@ func (c *execContext) ensureSession() error {
 			return err
 		}
 		c.session = s
-	}
-	if !c.bootstrapped {
-		if err := bootstrap(c.session); err != nil {
-			return err
-		}
-		c.bootstrapped = true
 	}
 	return nil
 }
@@ -299,6 +292,12 @@ func (c *execContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Valu
 		return vm.NIL, fmt.Errorf("decoding node %d result: %w", node.ID, err)
 	}
 	return val, nil
+}
+
+// HasPythonOp reports whether name was already installed in this session, so
+// py-rpc can skip transpilation and re-installation entirely.
+func (c *execContext) HasPythonOp(name string) bool {
+	return c.loadedOps[name]
 }
 
 // EnsurePythonOp installs a named Python operator into the session exactly
@@ -392,29 +391,6 @@ func defaultOpenTargetSession(target core.Target) (Session, error) {
 		BatchMode:             true,
 		ConnectTimeout:        10,
 	}, python.Stub())
-}
-
-// bootstrap sends the bootstrap program and verifies its acknowledgment. The
-// successful acknowledgment is internal and is never passed to the Reporter.
-func bootstrap(s Session) error {
-	if err := s.Send(protocol.BootstrapRequest(python.Bootstrap())); err != nil {
-		return err
-	}
-	line, err := s.Receive()
-	if err != nil {
-		return err
-	}
-	resp, err := decode(line)
-	if err != nil {
-		return err
-	}
-	if resp.RequestID != protocol.BootstrapRequestID {
-		return fmt.Errorf("bootstrap response request_id %d, want %d", resp.RequestID, protocol.BootstrapRequestID)
-	}
-	if resp.Error != nil {
-		return fmt.Errorf("bootstrap failed: %s", resp.Error)
-	}
-	return nil
 }
 
 // decode parses one raw JSONL line into a Response.

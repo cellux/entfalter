@@ -14,8 +14,8 @@ import json
 import sys
 import traceback
 
-# Operator registry. The `eval` operator below lets the bootstrap program
-# install further operators (notably `exec`) at run time.
+# Operator registry. The `eval` operator below lets the client install further
+# operators (notably the pygen-compiled `exec` operator) at run time.
 OPERATORS = {}
 
 
@@ -28,9 +28,9 @@ def _error_payload(exc):
 
 
 def _eval_operator(source):
-    # Execute bootstrap/interpreter source as statements in this module's
-    # global context so it can install further operators.
-    exec(compile(source, "<ent-bootstrap>", "exec"), globals())
+    # Execute interpreter source as statements in this module's global context
+    # so it can install further operators.
+    exec(compile(source, "<ent-eval>", "exec"), globals())
 
 
 def _dispatch(form):

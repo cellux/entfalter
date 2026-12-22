@@ -1,12 +1,15 @@
 ;; Self-contained `qemu-vm` node type, compiled into `ent.core` right after
-;; core.lg. Everything specific to QEMU lives in this file and its companion
-;; qemu_vm.py: no qemu-vm-specific code exists in internal/engine,
-;; internal/protocol, internal/graph, internal/load, or internal/python.
+;; exec.lg. Everything specific to QEMU lives in this file: the private pygen
+;; operators are transpiled on demand by py-rpc and installed over the JSONL
+;; `eval` channel.
 ;;
 ;; The node is a general, persistent, idempotent VM manager: a config map is
-;; normalised and validated here, the Python operator performs the actual work
-;; over the JSONL `eval` channel, and a `"running"` result registers an SSH
-;; target so `(run vm ...)` can execute an unmodified .ent file against it.
+;; normalised and validated in `prepare`, the Python operator performs the work
+;; over the JSONL channel, and a `"running"` result registers an SSH target so
+;; `(run vm ...)` can execute an unmodified .ent file against it.
+
+;; ---------------------------------------------------------------------------
+;; Config normalisation (host side; no Python involved).
 
 (def ^:private qemu-vm-keys
   #{:name :state :image :memory :cpus :user :boot-timeout :cache-dir :state-dir})
@@ -43,7 +46,7 @@
     (qemu-vm-fail (str key " is " (ent-type-name v) ", want a non-empty string")))
   v)
 
-(defn qemu-vm [cfg]
+(defn- normalize-qemu-vm-cfg [cfg]
   (when-not (and (map? cfg) (not (record? cfg)))
     (qemu-vm-fail (str "config is " (ent-type-name cfg) ", want a map")))
   (doseq [k (keys cfg)]
@@ -70,24 +73,705 @@
                         (qemu-vm-check-non-empty-string ":state-dir" (get cfg :state-dir))
                         nil)
             base-dir (active-base-dir*)]
-        (add-node* #'qemu-vm
-                   {"name" name
-                    "state" (subs (str state) 1)
-                    "image" image
-                    "memory" memory
-                    "cpus" cpus
-                    "user" user
-                    "boot_timeout" boot-timeout
-                    "cache_dir" cache-dir
-                    "state_dir" state-dir
-                    "base_dir" base-dir})))))
+        {"name" name
+         "state" (subs (str state) 1)
+         "image" image
+         "memory" memory
+         "cpus" cpus
+         "user" user
+         "boot_timeout" boot-timeout
+         "cache_dir" cache-dir
+         "state_dir" state-dir
+         "base_dir" base-dir}))))
 
-(defmethod run-node #'qemu-vm [ctx node]
-  (let [args (node-args* node)]
-    (when-not (= 1 (count args))
-      (throw (ex-info (str "qemu-vm: expected 1 argument, got " (count args)) {})))
-    (ensure-python-op* ctx "qemu_vm" qemu-vm-py*)
-    (let [res (rpc* ctx node "qemu_vm" (first args))]
+;; ---------------------------------------------------------------------------
+;; Python operators (transpiled on demand).
+
+(py/define ^:private spawned-procs {})
+
+(py/define ^:private iso-block 2048)
+
+(py/define ^:private iso-dchars "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+
+(py/define ^:private (tail text [limit 2000])
+  (assign! text ((. (or text "") strip)))
+  (if (<= (len text) limit)
+    (return text))
+  (return (+ "..." (py-slice text (- limit) nil))))
+
+(py/define ^:private (tail-log vm-dir)
+  {:imports [os]}
+  (assign! path (os.path.join vm-dir "qemu.log"))
+  (try
+    (with [(open path "r" :errors "replace") f]
+      (return (::tail ((. f read)))))
+    (except [OSError]
+      (return ""))))
+
+(py/define ^:private (run-cmd args **kwargs)
+  {:imports [subprocess]}
+  (return (subprocess.run args
+                          :capture-output true
+                          :text true
+                          **kwargs)))
+
+;; ---------------------------------------------------------------------------
+;; Path resolution
+
+(py/define ^:private (resolve-dir value base-dir env-value xdg-value *suffixes)
+  {:imports [os]}
+  (if value
+    [(if (os.path.isabs value)
+       (return (os.path.abspath value)))
+     (assign! base (or base-dir (os.getcwd)))
+     (return (os.path.abspath (os.path.join base value)))])
+  (if env-value
+    (return (os.path.abspath env-value)))
+  (assign! base (or xdg-value (os.path.expanduser "~")))
+  (return (os.path.join base *suffixes)))
+
+(py/define ^:private (cache-dir cfg)
+  {:imports [os]}
+  (return (::resolve-dir ((. cfg get) "cache_dir")
+                         ((. cfg get) "base_dir")
+                         (os.environ.get "ENT_CACHE_DIR")
+                         (or (os.environ.get "XDG_CACHE_HOME")
+                             (os.path.expanduser "~/.cache"))
+                         "ent"
+                         "images")))
+
+(py/define ^:private (state-root cfg)
+  {:imports [os]}
+  (return (::resolve-dir ((. cfg get) "state_dir")
+                         ((. cfg get) "base_dir")
+                         (os.environ.get "ENT_STATE_DIR")
+                         (or (os.environ.get "XDG_DATA_HOME")
+                             (os.path.expanduser "~/.local/share"))
+                         "ent"
+                         "vms")))
+
+(py/define ^:private (sanitize-basename name)
+  (assign! out [])
+  (for ch (or name "")
+    (if (or ((. ch isalnum)) (in ch "._-"))
+      ((. out append) ch)
+      ((. out append) "_")))
+  (return (or ((. "" join) out) "image")))
+
+(py/define ^:private (download-image cfg url parsed)
+  {:imports [hashlib os shutil tempfile urllib.request]}
+  (assign! cache (::cache-dir cfg))
+  (assign! basename (or (os.path.basename (. parsed path)) "image"))
+  (assign! digest (py-slice ((. (hashlib.sha256 ((. url encode) "utf-8")) hexdigest)) 0 16))
+  (assign! dest (os.path.join cache
+                              (% "%s-%s" (py-tuple digest (::sanitize-basename basename)))))
+  (if (os.path.isfile dest)
+    (return (os.path.abspath dest)))
+  (os.makedirs cache :exist-ok true)
+  (assign! [fd tmp] (tempfile.mkstemp :prefix ".ent-download-" :dir cache))
+  (try
+    (with [(os.fdopen fd "wb") f]
+      (with [(urllib.request.urlopen url) resp]
+        (assign! status (getattr resp "status" 200))
+        (if (!= status 200)
+          (raise (RuntimeError (% "qemu_vm: downloading %s returned HTTP %s"
+                                   (py-tuple url status)))))
+        (shutil.copyfileobj resp f))
+      ((. f flush))
+      (os.fsync ((. f fileno))))
+    (os.replace tmp dest)
+    (except [Exception]
+      (try
+        (os.unlink tmp)
+        (except [OSError]
+          (pass)))
+      (raise)))
+  (return (os.path.abspath dest)))
+
+(py/define ^:private (resolve-image cfg)
+  {:imports [os [:from urllib.parse urlparse]]}
+  (assign! image ((. cfg get) "image"))
+  (if (not image)
+    (raise (RuntimeError "qemu_vm: :image is required when :state is running")))
+  (assign! parsed (urlparse image))
+  (if (in (. parsed scheme) (py-tuple "http" "https"))
+    (return (::download-image cfg image parsed)))
+  (assign! path image)
+  (if (not (os.path.isabs path))
+    [(assign! base (or ((. cfg get) "base_dir") (os.getcwd)))
+     (assign! path (os.path.join base path))])
+  (assign! path (os.path.abspath path))
+  (if (not (os.path.isfile path))
+    (raise (RuntimeError (% "qemu_vm: image is not a regular file: %s" path))))
+  (return path))
+
+;; ---------------------------------------------------------------------------
+;; Artifacts
+
+(py/define ^:private (ensure-disk vm-dir image-path)
+  {:imports [os]}
+  (assign! disk (os.path.join vm-dir "disk.qcow2"))
+  (if (os.path.isfile disk)
+    (return disk))
+  (assign! tmp (+ disk ".tmp"))
+  (if (os.path.exists tmp)
+    (os.unlink tmp))
+  (assign! result (::run-cmd ["qemu-img" "create" "-f" "qcow2" "-F" "qcow2"
+                              "-b" image-path tmp]))
+  (if (!= (. result returncode) 0)
+    [(if (os.path.exists tmp)
+       (os.unlink tmp))
+     (raise (RuntimeError (% "qemu_vm: qemu-img create failed: %s"
+                              (::tail (. result stderr)))))])
+  (os.replace tmp disk)
+  (return disk))
+
+(py/define ^:private (ensure-keys vm-dir name)
+  {:imports [os]}
+  (assign! key (os.path.join vm-dir "id_ed25519"))
+  (assign! pub (+ key ".pub"))
+  (assign! created false)
+  (if (not (and (os.path.isfile key) (os.path.isfile pub)))
+    [(for path (py-tuple key pub)
+       (if (os.path.exists path)
+         (os.unlink path)))
+     (assign! result (::run-cmd ["ssh-keygen" "-t" "ed25519" "-N" "" "-f" key
+                                 "-C" (% "ent-%s" name)]))
+     (if (!= (. result returncode) 0)
+       (raise (RuntimeError (% "qemu_vm: ssh-keygen failed: %s"
+                                (::tail (. result stderr))))))
+     (os.chmod key 384)
+     (assign! created true)])
+  (return (py-tuple key pub created)))
+
+(py/define ^:private (find-iso-tool)
+  {:imports [shutil]}
+  (for tool (py-tuple "xorriso" "genisoimage" "mkisofs")
+    (if (shutil.which tool)
+      (return tool)))
+  (return nil))
+
+;; ---------------------------------------------------------------------------
+;; Minimal ISO 9660 + Joliet writer, standard library only.
+
+(py/define ^:private (iso-both16 value)
+  {:imports [struct]}
+  (return (+ (struct.pack "<H" value) (struct.pack ">H" value))))
+
+(py/define ^:private (iso-both32 value)
+  {:imports [struct]}
+  (return (+ (struct.pack "<I" value) (struct.pack ">I" value))))
+
+(py/define ^:private (iso-dir-record extent size flags name when)
+  {:imports [struct]}
+  (assign! name-len (len name))
+  (assign! length (+ 33 (+ name-len (if-else (= (% name-len 2) 0) 1 0))))
+  (assign! record (bytearray length))
+  (assign! (py-at record 0) length)
+  (assign! (py-at record 1) 0)
+  (assign! (py-slice record 2 10) (::iso-both32 extent))
+  (assign! (py-slice record 10 18) (::iso-both32 size))
+  (assign! (py-slice record 18 25)
+           (bytes [(- (. when year) 1900)
+                   (. when month)
+                   (. when day)
+                   (. when hour)
+                   (. when minute)
+                   (. when second)
+                   0]))
+  (assign! (py-at record 25) flags)
+  (assign! (py-slice record 28 32) (::iso-both16 1))
+  (assign! (py-at record 32) name-len)
+  (assign! (py-slice record 33 (+ 33 name-len)) name)
+  (return (bytes record)))
+
+(py/define ^:private (iso-directory entries when)
+  (assign! data (bytearray))
+  (for [extent size flags name] entries
+    (assign! record (::iso-dir-record extent size flags name when))
+    (if (> (+ (% (len data) ::iso-block) (len record)) ::iso-block)
+      (update! data + (* (py-bytes [0]) (- ::iso-block (% (len data) ::iso-block)))))
+    (update! data + record))
+  (if (% (len data) ::iso-block)
+    (update! data + (* (py-bytes [0]) (- ::iso-block (% (len data) ::iso-block)))))
+  (return (bytes data)))
+
+(py/define ^:private (iso-identifier longname)
+  (assign! out [])
+  (for ch ((. longname upper))
+    ((. out append) (if-else (in ch ::iso-dchars) ch "_")))
+  (assign! name (or ((. "" join) out) "FILE"))
+  (if (> (len name) 28)
+    (assign! name (py-slice name 0 28)))
+  (return ((. (+ name ";1") encode) "ascii")))
+
+(py/define ^:private (iso-path-table root-lba big-endian)
+  {:imports [struct]}
+  (assign! fmt-i (if-else big-endian ">I" "<I"))
+  (assign! fmt-h (if-else big-endian ">H" "<H"))
+  (assign! data (bytearray))
+  ((. data append) 1)
+  ((. data append) 0)
+  (update! data + (struct.pack fmt-i root-lba))
+  (update! data + (struct.pack fmt-h 1))
+  ((. data append) 0)
+  ((. data append) 0)
+  (return (bytes data)))
+
+(py/define ^:private (build-seed-iso files volume-label output-path)
+  {:imports [datetime os struct]}
+  (assign! block ::iso-block)
+  (assign! when (datetime.datetime.now datetime.timezone.utc))
+
+  (assign! items [])
+  (for [longname content] ((. files items))
+    (if (isinstance content str)
+      (assign! content ((. content encode) "utf-8")))
+    ((. items append) (py-tuple longname (bytes content))))
+
+  (assign! [pvd-lba svd-lba term-lba] (py-tuple 16 17 18))
+  (assign! [lpath-lba mpath-lba] (py-tuple 19 20))
+  (assign! iso-root-lba 21)
+
+  (assign! iso-names (dict-comp longname (::iso-identifier longname)
+                                :for [[longname _] items]))
+  (assign! joliet-names (dict-comp longname ((. longname encode) "utf-16-be")
+                                   :for [[longname _] items]))
+
+  (def dir-size [names]
+    (assign! total (+ 34 34))
+    (for name names
+      (update! total + (+ 33 (+ (len name) (if-else (= (% (len name) 2) 0) 1 0)))))
+    (assign! rem (% total block))
+    (return (+ total (if-else rem (- block rem) 0))))
+
+  (assign! iso-dir-size (dir-size ((. iso-names values))))
+  (assign! joliet-dir-size (dir-size ((. joliet-names values))))
+  (assign! iso-root-sectors (// iso-dir-size block))
+  (assign! joliet-root-lba (+ iso-root-lba iso-root-sectors))
+  (assign! joliet-root-sectors (// joliet-dir-size block))
+
+  (assign! file-lbas {})
+  (assign! cursor (+ joliet-root-lba joliet-root-sectors))
+  (for [longname content] items
+    (assign! (py-at file-lbas longname) (py-tuple cursor (len content)))
+    (update! cursor + (// (+ (len content) (- block 1)) block)))
+  (assign! total-blocks cursor)
+
+  (def build-dir [names self-lba size]
+    (assign! entries [(py-tuple self-lba size 2 (py-bytes [0]))
+                      (py-tuple self-lba size 2 (py-bytes [1]))])
+    (for [longname name] ((. names items))
+      (assign! [lba length] (py-at file-lbas longname))
+      ((. entries append) (py-tuple lba length 0 name)))
+    (return (::iso-directory entries when)))
+
+  (assign! iso-root (build-dir iso-names iso-root-lba iso-dir-size))
+  (assign! joliet-root (build-dir joliet-names joliet-root-lba joliet-dir-size))
+  (assert (= (len iso-root) iso-dir-size))
+  (assert (= (len joliet-root) joliet-dir-size))
+
+  (assign! path-table (::iso-path-table iso-root-lba false))
+  (assign! path-table-size (len path-table))
+
+  (def volume-descriptor [kind joliet]
+    (assign! vd (bytearray block))
+    (assign! (py-at vd 0) kind)
+    (assign! (py-slice vd 1 6) (py-bytes "CD001"))
+    (assign! (py-at vd 6) 1)
+    (if joliet
+      [(assign! label (py-slice ((. volume-label encode) "utf-16-be") 0 32))
+       (update! label + (* (py-bytes [0 32]) (// (- 32 (len label)) 2)))
+       (assign! (py-slice vd 40 72) (py-slice label 0 32))
+       (assign! (py-slice vd 88 91) (py-bytes "%/E"))
+       (assign! [root-lba root-size] (py-tuple joliet-root-lba joliet-dir-size))]
+      [(assign! (py-slice vd 40 72)
+                ((. (py-slice ((. volume-label encode) "ascii") 0 32) ljust) 32 (py-bytes [32])))
+       (assign! [root-lba root-size] (py-tuple iso-root-lba iso-dir-size))])
+    (assign! (py-slice vd 80 88) (::iso-both32 total-blocks))
+    (assign! (py-slice vd 120 124) (::iso-both16 1))
+    (assign! (py-slice vd 124 128) (::iso-both16 1))
+    (assign! (py-slice vd 128 132) (::iso-both16 block))
+    (assign! (py-slice vd 132 140) (::iso-both32 path-table-size))
+    (assign! (py-slice vd 140 144) (struct.pack "<I" lpath-lba))
+    (assign! (py-slice vd 148 152) (struct.pack ">I" mpath-lba))
+    (assign! (py-slice vd 156 190) (::iso-dir-record root-lba root-size 2 (py-bytes [0]) when))
+    (assign! (py-at vd 881) 1)
+    (return (bytes vd)))
+
+  (def terminator []
+    (assign! vd (bytearray block))
+    (assign! (py-at vd 0) 255)
+    (assign! (py-slice vd 1 6) (py-bytes "CD001"))
+    (assign! (py-at vd 6) 1)
+    (return (bytes vd)))
+
+  (assign! image (bytearray))
+  (update! image + (* (py-bytes [0]) (* 16 block)))
+  (update! image + (volume-descriptor 1 false))
+  (update! image + (volume-descriptor 2 true))
+  (update! image + (terminator))
+  (update! image + ((. path-table ljust) block (py-bytes [0])))
+  (update! image + ((. (::iso-path-table iso-root-lba true) ljust) block (py-bytes [0])))
+  (update! image + iso-root)
+  (update! image + joliet-root)
+  (for [_ content] items
+    (update! image + content)
+    (assign! rem (% (len content) block))
+    (if rem
+      (update! image + (* (py-bytes [0]) (- block rem)))))
+  (if (!= (len image) (* total-blocks block))
+    (raise (RuntimeError (% "qemu_vm: internal error building seed ISO: %d bytes, expected %d"
+                           (py-tuple (len image) (* total-blocks block))))))
+
+  (with [(open output-path "wb") f]
+    ((. f write) image)
+    ((. f flush))
+    (os.fsync ((. f fileno))))
+  (return output-path))
+
+(py/define ^:private (ensure-seed vm-dir name user pubkey [force false])
+  {:imports [os]}
+  (assign! seed (os.path.join vm-dir "seed.iso"))
+  (if (and (os.path.isfile seed) (not force))
+    (return seed))
+  (assign! seed-dir (os.path.join vm-dir "seed"))
+  (os.makedirs seed-dir :exist-ok true)
+  (assign! meta-data (% "instance-id: ent-%s\nlocal-hostname: %s\n" (py-tuple name name)))
+  (with [(open (os.path.join seed-dir "meta-data") "w") f]
+    ((. f write) meta-data))
+  (with [(open pubkey "r") f]
+    (assign! authorized ((. ((. f read)) strip))))
+  (assign! user-data
+           (% "#cloud-config\nusers:\n  - name: %s\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    shell: /bin/bash\n    ssh_authorized_keys:\n      - %s\npackage_update: false\n"
+              (py-tuple user authorized)))
+  (with [(open (os.path.join seed-dir "user-data") "w") f]
+    ((. f write) user-data))
+  (assign! tmp (+ seed ".tmp"))
+  (if (os.path.exists tmp)
+    (os.unlink tmp))
+  (assign! tool (::find-iso-tool))
+  (if (is tool nil)
+    (::build-seed-iso {"meta-data" meta-data "user-data" user-data} "cidata" tmp)
+    [(if (= tool "xorriso")
+       (assign! args ["xorriso" "-as" "mkisofs"])
+       (assign! args [tool]))
+     (update! args + ["-volid" "cidata" "-joliet" "-rock" "-output" tmp seed-dir])
+     (assign! result (::run-cmd args))
+     (if (!= (. result returncode) 0)
+       [(if (os.path.exists tmp)
+          (os.unlink tmp))
+        (raise (RuntimeError (% "qemu_vm: building %s failed: %s"
+                                (py-tuple tool (::tail (. result stderr))))))])])
+  (os.replace tmp seed)
+  (return seed))
+
+;; ---------------------------------------------------------------------------
+;; Process identity, liveness, and stop
+
+(py/define ^:private (reap pid)
+  (assign! proc ((. ::spawned-procs get) pid))
+  (if (is proc nil)
+    (return))
+  ((. proc poll))
+  (if (is-not (. proc returncode) nil)
+    ((. ::spawned-procs pop) pid nil)))
+
+(py/define ^:private (proc-alive pid vm-dir)
+  {:imports [os]}
+  (if (or (not pid) (<= pid 0))
+    (return false))
+  (try
+    (with [(open (% "/proc/%d/stat" pid) "r") f]
+      (assign! stat ((. f read))))
+    (except [OSError]
+      (return false)))
+  (try
+    (assign! close ((. stat rindex) ")"))
+    (assign! state (py-at stat (+ close 2)))
+    (except [[ValueError IndexError]]
+      (return false)))
+  (if (= state "Z")
+    (return false))
+  (try
+    (with [(open (% "/proc/%d/cmdline" pid) "rb") f]
+      (assign! cmdline ((. ((. ((. f read)) decode) "utf-8" "replace") replace) "\u0000" " ")))
+    (except [OSError]
+      (return false)))
+  (return (in (os.path.join vm-dir "disk.qcow2") cmdline)))
+
+(py/define ^:private (vm-alive state vm-dir)
+  (assign! pid (or ((. (or state {}) get) "pid") 0))
+  (::reap pid)
+  (return (::proc-alive pid vm-dir)))
+
+(py/define ^:private (stop-vm pid vm-dir)
+  {:imports [os signal time]}
+  (if (or (not pid) (<= pid 0) (not (::proc-alive pid vm-dir)))
+    [(::reap pid)
+     (return false)])
+  (try
+    (os.kill pid signal.SIGTERM)
+    (except [ProcessLookupError]
+      (::reap pid)
+      (return false)))
+  (assign! deadline (+ (time.time) 5))
+  (while (< (time.time) deadline)
+    (::reap pid)
+    (if (not (::proc-alive pid vm-dir))
+      (return true))
+    (time.sleep 0.1))
+  (try
+    (os.kill pid signal.SIGKILL)
+    (except [ProcessLookupError]
+      (pass)))
+  (assign! deadline (+ (time.time) 5))
+  (while (< (time.time) deadline)
+    (::reap pid)
+    (if (not (::proc-alive pid vm-dir))
+      (return true))
+    (time.sleep 0.1))
+  (return true))
+
+;; ---------------------------------------------------------------------------
+;; QEMU launch and SSH readiness
+
+(py/define ^:private (kvm-available)
+  {:imports [os]}
+  (if (not (os.path.exists "/dev/kvm"))
+    (return false))
+  (try
+    (assign! fd (os.open "/dev/kvm" os.O_RDWR))
+    (os.close fd)
+    (return true)
+    (except [OSError]
+      (return false))))
+
+(py/define ^:private (free-port)
+  {:imports [socket]}
+  (assign! s (socket.socket socket.AF_INET socket.SOCK_STREAM))
+  (try
+    (s.bind (py-tuple "127.0.0.1" 0))
+    (return (py-at ((. s getsockname)) 1))
+    (finally
+      (s.close))))
+
+(py/define ^:private (port-available port)
+  {:imports [socket]}
+  (assign! s (socket.socket socket.AF_INET socket.SOCK_STREAM))
+  (try
+    (s.bind (py-tuple "127.0.0.1" port))
+    (return true)
+    (except [OSError]
+      (return false))
+    (finally
+      (s.close))))
+
+(py/define ^:private (pick-port saved)
+  (if saved
+    [(assign! port ((. saved get) "port"))
+     (if (and port (::port-available port))
+       (return port))])
+  (return (::free-port)))
+
+(py/define ^:private (start-qemu cfg vm-dir disk seed port)
+  {:imports [os subprocess]}
+  (assign! args ["qemu-system-x86_64"
+                 "-name" (% "ent-vm-%s" (py-at cfg "name"))
+                 "-display" "none"
+                 "-m" (py-at cfg "memory")
+                 "-smp" (str (py-at cfg "cpus"))])
+  (if (::kvm-available)
+    (update! args + ["-enable-kvm" "-cpu" "host"])
+    (update! args + ["-machine" "accel=tcg"]))
+  (update! args + ["-drive" (% "file=%s,format=qcow2,if=virtio" disk)
+                   "-drive" (% "file=%s,format=raw,media=cdrom,readonly=on" seed)
+                   "-nic" (% "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:%d-:22" port)])
+  (assign! log-path (os.path.join vm-dir "qemu.log"))
+  (assign! log (open log-path "ab"))
+  (try
+    (assign! proc (subprocess.Popen args
+                                    :stdin subprocess.DEVNULL
+                                    :stdout log
+                                    :stderr log
+                                    :start-new-session true))
+    (finally
+      ((. log close))))
+  (assign! (py-at ::spawned-procs (. proc pid)) proc)
+  (return proc))
+
+(py/define ^:private (ssh-args host port user key remote)
+  (return (+ ["ssh"
+              "-F" "/dev/null"
+              "-o" "StrictHostKeyChecking=no"
+              "-o" "UserKnownHostsFile=/dev/null"
+              "-o" "IdentitiesOnly=yes"
+              "-o" "BatchMode=yes"
+              "-o" "ConnectTimeout=5"
+              "-p" (str port)
+              "-l" user
+              "-i" key
+              "--" host]
+             (list remote))))
+
+(py/define ^:private (wait-ssh cfg st vm-dir alive deadline)
+  {:imports [subprocess time]}
+  (assign! last-ssh-err "")
+  (while (< (time.time) deadline)
+    (if (not (alive))
+      (raise (RuntimeError (% "qemu_vm: QEMU for %s exited before SSH became ready: %s"
+                               (py-tuple (py-at cfg "name") (::tail-log vm-dir))))))
+    (assign! remaining (- deadline (time.time)))
+    (if (<= remaining 0)
+      (break))
+    (try
+      (assign! result (subprocess.run (::ssh-args (py-at st "host")
+                                                  (py-at st "port")
+                                                  (py-at st "user")
+                                                  (py-at st "key_path")
+                                                  ["python3" "--version"])
+                                      :capture-output true
+                                      :text true
+                                      :timeout (min 5 remaining)))
+      (if (= (. result returncode) 0)
+        (return))
+      (assign! last-ssh-err (::tail (or (. result stderr) (. result stdout))))
+      (except [subprocess.TimeoutExpired]
+        (assign! last-ssh-err "ssh probe timed out")))
+    (time.sleep 0.5))
+  (assign! details [])
+  (if last-ssh-err
+    ((. details append) (% "last ssh error: %s" last-ssh-err)))
+  (assign! log-tail (::tail-log vm-dir))
+  (if log-tail
+    ((. details append) (% "qemu.log: %s" log-tail)))
+  (assign! suffix (if-else details (+ ": " ((. "; " join) details)) ""))
+  (raise (RuntimeError (% "qemu_vm: VM %s did not become SSH-ready within %ss%s"
+                           (py-tuple (py-at cfg "name")
+                                     ((. cfg get) "boot_timeout" 120)
+                                     suffix)))))
+
+;; ---------------------------------------------------------------------------
+;; State transitions
+
+(py/define ^:private (read-state vm-dir)
+  {:imports [json os]}
+  (assign! path (os.path.join vm-dir "state.json"))
+  (if (not (os.path.isfile path))
+    (return nil))
+  (try
+    (with [(open path "r") f]
+      (assign! data (json.load f)))
+    (if (isinstance data dict)
+      (return data))
+    (return nil)
+    (except [[OSError ValueError]]
+      (return nil))))
+
+(py/define ^:private (write-state vm-dir state)
+  {:imports [json os]}
+  (assign! path (os.path.join vm-dir "state.json"))
+  (assign! tmp (+ path ".tmp"))
+  (with [(open tmp "w") f]
+    (json.dump state f :sort-keys true)
+    ((. f flush))
+    (os.fsync ((. f fileno))))
+  (os.replace tmp path))
+
+(py/define ^:private (running-result name st changed)
+  (return {"name" name
+           "state" "running"
+           "changed" changed
+           "host" ((. st get) "host" "127.0.0.1")
+           "port" ((. st get) "port")
+           "user" ((. st get) "user")
+           "key_path" ((. st get) "key_path")}))
+
+(py/define ^:private (ensure-running cfg vm-dir name user)
+  {:imports [os time]}
+  (assign! saved (::read-state vm-dir))
+  (assign! timeout ((. cfg get) "boot_timeout" 120))
+
+  (if (and saved (::vm-alive saved vm-dir))
+    [(assign! deadline (+ (time.time) timeout))
+     (::wait-ssh cfg saved vm-dir (lambda [] (::vm-alive saved vm-dir)) deadline)
+     (return (::running-result name saved false))])
+
+  (os.makedirs vm-dir :exist-ok true)
+  (assign! image (::resolve-image cfg))
+  (assign! disk (::ensure-disk vm-dir image))
+  (assign! [key pub keys-created] (::ensure-keys vm-dir name))
+  (assign! seed (::ensure-seed vm-dir name user pub :force keys-created))
+
+  (assign! port (::pick-port saved))
+  (assign! proc (::start-qemu cfg vm-dir disk seed port))
+  (assign! new-state {"name" name
+                      "pid" (. proc pid)
+                      "host" "127.0.0.1"
+                      "port" port
+                      "user" user
+                      "key_path" key
+                      "image_path" image})
+  (::write-state vm-dir new-state)
+
+  (assign! deadline (+ (time.time) timeout))
+  (try
+    (::wait-ssh cfg new-state vm-dir (lambda [] (is ((. proc poll)) nil)) deadline)
+    (except [Exception]
+      (::stop-vm (. proc pid) vm-dir)
+      (assign! (py-at new-state "pid") 0)
+      (::write-state vm-dir new-state)
+      (raise)))
+  (return (::running-result name new-state true)))
+
+(py/define ^:private (ensure-stopped vm-dir name)
+  (assign! saved (::read-state vm-dir))
+  (if (and saved (::vm-alive saved vm-dir))
+    [(::stop-vm (or ((. saved get) "pid") 0) vm-dir)
+     (assign! (py-at saved "pid") 0)
+     (::write-state vm-dir saved)
+     (return {"name" name "state" "stopped" "changed" true})])
+  (if saved
+    [(assign! (py-at saved "pid") 0)
+     (::write-state vm-dir saved)])
+  (return {"name" name "state" "stopped" "changed" false}))
+
+(py/define ^:private (ensure-absent vm-dir name)
+  {:imports [os shutil]}
+  (assign! saved (::read-state vm-dir))
+  (if (and saved (::vm-alive saved vm-dir))
+    (::stop-vm (or ((. saved get) "pid") 0) vm-dir))
+  (if (os.path.isdir vm-dir)
+    [(shutil.rmtree vm-dir)
+     (return {"name" name "state" "absent" "changed" true})])
+  (return {"name" name "state" "absent" "changed" false}))
+
+(py/define ^:private (qemu-vm-op cfg)
+  {:imports [os]}
+  (if (not (isinstance cfg dict))
+    (raise (RuntimeError (% "qemu_vm: config is %r, want an object" (py-tuple cfg)))))
+  (assign! name ((. cfg get) "name"))
+  (if (not name)
+    (raise (RuntimeError "qemu_vm: :name is required")))
+  (assign! state (or ((. cfg get) "state") "running"))
+  (assign! user (or ((. cfg get) "user") "ent"))
+  (assign! vm-dir (os.path.join (::state-root cfg) name))
+  (if (= state "running")
+    (return (::ensure-running cfg vm-dir name user)))
+  (if (= state "stopped")
+    (return (::ensure-stopped vm-dir name)))
+  (if (= state "absent")
+    (return (::ensure-absent vm-dir name)))
+  (raise (RuntimeError (% "qemu_vm: unknown :state %r" (py-tuple state)))))
+
+;; ---------------------------------------------------------------------------
+;; The public qemu-vm node.
+
+(defnode qemu-vm [cfg]
+  (prepare [node]
+    (assoc node :cfg (normalize-qemu-vm-cfg cfg)))
+  (run [ctx node]
+    (let [res (py-rpc ctx node #'qemu-vm-op (get node :cfg cfg))]
       (when (= "running" (get res "state"))
         (register-target* ctx node res))
       res)))

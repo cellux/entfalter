@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/nooga/let-go/pkg/rt"
 	"github.com/nooga/let-go/pkg/vm"
 )
 
@@ -213,5 +214,113 @@ func TestUnwrapNodeRejections(t *testing.T) {
 	// A wrapper whose node is nil must also be rejected.
 	if got, ok := UnwrapNode(&nodeValue{node: nil}); ok || got != nil {
 		t.Fatalf("UnwrapNode(nil-node wrapper) = (%v, true), want (nil, false)", got)
+	}
+}
+
+func TestNewNodeIsDraft(t *testing.T) {
+	n := NewNode(execVar(), vm.String("a"))
+	if n.ID != 0 {
+		t.Fatalf("draft node ID = %d, want 0", n.ID)
+	}
+	if n.Data == nil || n.Data.RawCount() != 0 {
+		t.Fatalf("draft node Data = %v, want empty map", n.Data)
+	}
+}
+
+func TestAppendAssignsIDAndValidates(t *testing.T) {
+	g := New()
+	draft := NewNode(execVar(), vm.String("a"))
+	registered, err := g.Append(draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registered.ID != 1 {
+		t.Fatalf("ID = %d, want 1", registered.ID)
+	}
+	if _, err := g.Append(registered); err == nil {
+		t.Fatal("append of a registered node should fail")
+	}
+	if _, err := g.Append(nil); err == nil {
+		t.Fatal("append of nil should fail")
+	}
+	if _, err := g.Append(&Node{}); err == nil {
+		t.Fatal("append of a node without an operator should fail")
+	}
+	if len(g.Nodes()) != 1 {
+		t.Fatalf("graph length = %d, want 1", len(g.Nodes()))
+	}
+}
+
+func TestNodeDataLookupAndAssoc(t *testing.T) {
+	g := New()
+	n := g.Add(execVar(), vm.String("date"))
+	base := WrapNode(n)
+	assocd, ok := base.(vm.Associative)
+	if !ok {
+		t.Fatal("nodeValue does not implement vm.Associative")
+	}
+	updated := assocd.Assoc(vm.Keyword("cmd"), vm.String("ls"))
+
+	// The original must be untouched (copy-on-write).
+	if n.Data.RawCount() != 0 {
+		t.Fatalf("original node data mutated: %v", n.Data)
+	}
+
+	lookup, ok := updated.(vm.Lookup)
+	if !ok {
+		t.Fatal("updated node does not implement vm.Lookup")
+	}
+	if got := lookup.ValueAt(vm.Keyword("cmd")); got != vm.String("ls") {
+		t.Fatalf("(get node :cmd) = %v, want ls", got)
+	}
+	if got := lookup.ValueAtOr(vm.Keyword("missing"), vm.String("dflt")); got != vm.String("dflt") {
+		t.Fatalf("(get node :missing :dflt) = %v, want dflt", got)
+	}
+	kl, ok := updated.(vm.KeywordLookup)
+	if !ok {
+		t.Fatal("updated node does not implement vm.KeywordLookup")
+	}
+	if got := kl.ValueAtKeyword(vm.Keyword("cmd")); got != vm.String("ls") {
+		t.Fatalf("(:cmd node) = %v, want ls", got)
+	}
+	keyed, ok := updated.(vm.Keyed)
+	if !ok {
+		t.Fatal("updated node does not implement vm.Keyed")
+	}
+	if keyed.Contains(vm.Keyword("cmd")) != vm.TRUE {
+		t.Fatal("(contains? node :cmd) = false, want true")
+	}
+	if keyed.Contains(vm.Keyword("nope")) != vm.FALSE {
+		t.Fatal("(contains? node :nope) = true, want false")
+	}
+
+	dissocd := updated.(vm.Associative).Dissoc(vm.Keyword("cmd"))
+	if dissocd.(vm.Keyed).Contains(vm.Keyword("cmd")) != vm.FALSE {
+		t.Fatal("dissoc did not remove the key")
+	}
+	// The intermediate node is still intact.
+	if keyed.Contains(vm.Keyword("cmd")) != vm.TRUE {
+		t.Fatal("dissoc mutated the source node")
+	}
+
+	// An explicit nil value must NOT fall back to the default (standard Clojure
+	// get / keyword-lookup semantics).
+	withNil := assocd.Assoc(vm.Keyword("empty"), vm.NIL)
+	if got := withNil.(vm.Lookup).ValueAtOr(vm.Keyword("empty"), vm.String("dflt")); got != vm.NIL {
+		t.Fatalf("(get node :empty :dflt) = %v, want nil", got)
+	}
+	if got := withNil.(vm.KeywordLookup).ValueAtKeywordOr(vm.Keyword("empty"), vm.String("dflt")); got != vm.NIL {
+		t.Fatalf("(:empty node :dflt) = %v, want nil", got)
+	}
+}
+
+func TestNodeIsNotAMap(t *testing.T) {
+	g := New()
+	got, err := rt.CoreIsMap(WrapNode(g.Add(execVar())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != vm.FALSE {
+		t.Fatal("(map? node) = true, want false")
 	}
 }
