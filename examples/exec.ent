@@ -1,8 +1,8 @@
-# this file can be executed locally by running `ent exec.ent`
-# or on a host by running `ent -h localhost exec.ent`
-# the output is a log of node executions, with one line per node
+;; this file can be executed locally by running `ent examples/exec.ent`
+;; or on a host by running `ent -h localhost examples/exec.ent`
+;; the output is a log of node executions, with one line per node
 
-exec("date")
+(exec "date")
 
-# this node has name `date2`
-date2 = exec(["date", "+%Y%m%d-%H%M%S"])
+;; this node has name `date2`
+(def date2 (exec ["date" "+%Y%m%d-%H%M%S"]))

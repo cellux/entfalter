@@ -1,5 +1,5 @@
-// Command ent loads one Starlark .ent file and executes its exec(...) nodes on
-// a local Python 3 process or on one SSH target.
+// Command ent loads one let-go .ent file and executes its exec(...) nodes on a
+// local Python 3 process or on one SSH target.
 package main
 
 import (

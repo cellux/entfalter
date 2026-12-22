@@ -58,12 +58,13 @@ func (g *Graph) Nodes() []*Node { return g.nodes }
 // Len returns the number of nodes.
 func (g *Graph) Len() int { return len(g.nodes) }
 
-// AssignNames assigns final global names to nodes.
+// AssignNames assigns final namespace-var names to nodes.
 //
-// bindings maps a Starlark global name to the node it is bound to. A node bound
-// to more than one name is a deterministic graph-construction error. Because
-// only final globals are inspected, a name rebound from one node to another
-// during evaluation simply appears once, bound to its final node.
+// bindings maps a .ent namespace's unqualified var name to the node its final
+// root value refers to. A node bound to more than one name is a deterministic
+// graph-construction error. Because only final roots are inspected, a name
+// rebound from one node to another during evaluation simply appears once,
+// bound to its final node.
 func (g *Graph) AssignNames(bindings map[string]*Node) error {
 	names := make(map[*Node][]string, len(bindings))
 	for name, node := range bindings {
