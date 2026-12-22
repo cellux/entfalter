@@ -2,8 +2,11 @@
 
 // Live QEMU integration tests. They are excluded from the default test run by
 // the `qemu` build tag and are opted into with `make test-qemu`. They need
-// qemu-system-x86_64, qemu-img, ssh, ssh-keygen, an ISO tool (xorriso,
-// genisoimage, or mkisofs), and either network access or a cached image.
+// qemu-system-x86_64, qemu-img, ssh, ssh-keygen, and either network access or a
+// cached image. The seed ISO is written by a standard-library-only ISO 9660 +
+// Joliet writer in internal/core/qemu_vm.lg; an external tool (xorriso,
+// genisoimage, or mkisofs) is used only when one happens to be installed. KVM is
+// used when /dev/kvm is available, otherwise the VM falls back to TCG.
 //
 // The cloud image is cached in .cache/images and VM state in .cache/vms under
 // the repository root. ENT_QEMU_IMAGE overrides the image URL.
@@ -266,11 +269,20 @@ const pyNodeDriverTemplate = `(py/define (double-op x)
   {:imports [os]}
   (return {"value" (::double-op x) "host" (. (os.uname) nodename)}))
 
+(py/define (tag-op value)
+  (return {"forwarded" value}))
+
 (defnode doubler [x]
   (prepare [node]
     (assoc node :x x))
   (run [ctx node]
-    (py-rpc ctx node #'main-op (get node :x x))))
+    (let [res (py-rpc ctx node #'main-op (get node :x x))]
+      (assoc node :result res :value (get res "value")))))
+
+(defnode forwarder [prev]
+  (run [ctx node]
+    (let [res (py-rpc ctx node #'tag-op (:value (resolve-node ctx prev)))]
+      (assoc node :result res))))
 
 (let [cfg {:name "test-py-node"
            :image %q
@@ -278,7 +290,9 @@ const pyNodeDriverTemplate = `(py/define (double-op x)
            :state-dir "../.cache/vms"}]
   (with-cleanup
     (let [vm (qemu-vm cfg)]
-      (run vm (graph (doubler 21))))
+      (run vm (graph
+                (let [d (doubler 21)]
+                  (forwarder d)))))
     (qemu-vm (assoc cfg :state :absent))))
 `
 
@@ -304,17 +318,24 @@ func TestQemuUserPyNodeEndToEnd(t *testing.T) {
 		t.Fatalf("no changed:true absent record in:\n%s", out)
 	}
 
-	var gotValue bool
+	var gotValue, gotForwarded bool
 	for _, rec := range records {
 		if _, ok := rec["target"]; !ok {
 			continue
 		}
-		if resultMap(t, rec)["value"] == float64(42) {
+		result := resultMap(t, rec)
+		if result["value"] == float64(42) {
 			gotValue = true
+		}
+		if result["forwarded"] == float64(42) {
+			gotForwarded = true
 		}
 	}
 	if !gotValue {
 		t.Fatalf("no target-attributed value:42 record in:\n%s", out)
+	}
+	if !gotForwarded {
+		t.Fatalf("forwarder did not read the doubler result via resolve-node in:\n%s", out)
 	}
 
 	assertNoQemuProcess(t, "test-py-node")

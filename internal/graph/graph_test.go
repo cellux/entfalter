@@ -314,6 +314,130 @@ func TestNodeDataLookupAndAssoc(t *testing.T) {
 	}
 }
 
+func TestNodeAssocPreservesCanonicalIdentity(t *testing.T) {
+	g := New()
+	n := g.Add(execVar(), vm.String("date"))
+	base := WrapNode(n)
+
+	updated := base.(vm.Associative).Assoc(vm.Keyword("result"), vm.String("ok"))
+
+	got, ok := UnwrapNode(updated)
+	if !ok {
+		t.Fatal("UnwrapNode rejected the assoc'd node")
+	}
+	if got != n {
+		t.Fatalf("UnwrapNode(assoc'd) = %p, want the canonical node %p", got, n)
+	}
+	if n.Data.RawCount() != 0 {
+		t.Fatalf("Assoc mutated the canonical node Data: %v", n.Data)
+	}
+	data, ok := UnwrapNodeData(updated)
+	if !ok {
+		t.Fatal("UnwrapNodeData rejected the assoc'd node")
+	}
+	if got := data.ValueAt(vm.Keyword("result")); got != vm.String("ok") {
+		t.Fatalf("assoc'd :result = %v, want ok", got)
+	}
+
+	// Dissoc on the override still yields the canonical pointer.
+	dropped := updated.(vm.Associative).Dissoc(vm.Keyword("result"))
+	if got, _ := UnwrapNode(dropped); got != n {
+		t.Fatalf("UnwrapNode(dissoc'd) = %p, want %p", got, n)
+	}
+}
+
+func TestNodeDissocOverridesLoadTimeData(t *testing.T) {
+	g := New()
+	n, err := g.AppendWithData(NewNode(execVar(), vm.String("x")), pmap(vm.Keyword("k"), vm.String("v")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := n.Data.ValueAt(vm.Keyword("k")); got != vm.String("v") {
+		t.Fatalf("registered Data[:k] = %v, want v", got)
+	}
+
+	// Removing the last prepared key must produce a non-nil empty override so
+	// the load-time value does not reappear through the fallback.
+	dropped := WrapNode(n).(vm.Associative).Dissoc(vm.Keyword("k"))
+	if got := dropped.(vm.Lookup).ValueAt(vm.Keyword("k")); got != vm.NIL {
+		t.Fatalf("dissoc'd (get node :k) = %v, want nil", got)
+	}
+	data, ok := UnwrapNodeData(dropped)
+	if !ok {
+		t.Fatal("UnwrapNodeData rejected the dissoc'd node")
+	}
+	if data == nil || data.RawCount() != 0 {
+		t.Fatalf("dissoc'd data = %v, want a non-nil empty override", data)
+	}
+}
+
+func TestWrapNodeWithData(t *testing.T) {
+	g := New()
+	n := g.Add(execVar(), vm.String("x"))
+
+	if got := WrapNodeWithData(nil, nil); got != vm.NIL {
+		t.Fatalf("WrapNodeWithData(nil, nil) = %#v, want vm.NIL", got)
+	}
+
+	v := WrapNodeWithData(n, nil)
+	data, ok := UnwrapNodeData(v)
+	if !ok || data == nil || data.RawCount() != 0 {
+		t.Fatalf("WrapNodeWithData(n, nil) data = %v (ok=%v), want an empty map override", data, ok)
+	}
+	if got, _ := UnwrapNode(v); got != n {
+		t.Fatalf("UnwrapNode = %p, want the canonical node %p", got, n)
+	}
+
+	override := pmap(vm.Keyword("result"), vm.String("ok"))
+	wv := WrapNodeWithData(n, override)
+	got, ok := UnwrapNodeData(wv)
+	if !ok || got != override {
+		t.Fatalf("UnwrapNodeData = %v (ok=%v), want the explicit override", got, ok)
+	}
+}
+
+func TestUnwrapNodeDataRejections(t *testing.T) {
+	cases := map[string]vm.Value{
+		"go nil":     nil,
+		"nil value":  vm.NIL,
+		"string":     vm.String("<ent.node 1>"),
+		"wrong type": vm.MakeInt(1),
+	}
+	for name, v := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got, ok := UnwrapNodeData(v); ok || got != nil {
+				t.Fatalf("UnwrapNodeData(%#v) = (%v, true), want (nil, false)", v, got)
+			}
+		})
+	}
+	if got, ok := UnwrapNodeData(&nodeValue{node: nil}); ok || got != nil {
+		t.Fatalf("UnwrapNodeData(nil-node wrapper) = (%v, true), want (nil, false)", got)
+	}
+	// With no override, the load-time Data is returned.
+	g := New()
+	n := g.Add(execVar(), vm.String("x"))
+	if got, ok := UnwrapNodeData(WrapNode(n)); !ok || got != n.Data {
+		t.Fatalf("UnwrapNodeData = %v (ok=%v), want n.Data %v", got, ok, n.Data)
+	}
+}
+
+func TestNodeEqualsWithData(t *testing.T) {
+	g := New()
+	n := g.Add(execVar(), vm.String("x"))
+	d := pmap(vm.Keyword("result"), vm.String("ok"))
+
+	base := WrapNode(n)
+	if base.(interface{ Equals(vm.Value) bool }).Equals(WrapNodeWithData(n, d)) {
+		t.Fatal("WrapNode(n) Equals WrapNodeWithData(n, d) = true, want false")
+	}
+	if !WrapNodeWithData(n, d).(interface{ Equals(vm.Value) bool }).Equals(WrapNodeWithData(n, d)) {
+		t.Fatal("equal overrides compare unequal, want true")
+	}
+	if WrapNodeWithData(n, d).(interface{ Equals(vm.Value) bool }).Equals(WrapNodeWithData(n, pmap(vm.Keyword("result"), vm.String("no")))) {
+		t.Fatal("different overrides compare equal, want false")
+	}
+}
+
 func TestNodeIsNotAMap(t *testing.T) {
 	g := New()
 	got, err := rt.CoreIsMap(WrapNode(g.Add(execVar())))
@@ -323,4 +447,9 @@ func TestNodeIsNotAMap(t *testing.T) {
 	if got != vm.FALSE {
 		t.Fatal("(map? node) = true, want false")
 	}
+}
+
+// pmap builds a persistent map value from alternating keys and values.
+func pmap(kvs ...vm.Value) *vm.PersistentMap {
+	return vm.NewPersistentMap(kvs)
 }

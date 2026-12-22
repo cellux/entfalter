@@ -52,6 +52,7 @@ type fakeContext struct {
 	subGraphs []*graph.Graph
 	runOn     []*graph.Node
 	targets   map[*graph.Node]Target
+	nodeState map[*graph.Node]*vm.PersistentMap
 
 	ensureErr error
 	reportErr error
@@ -106,6 +107,18 @@ func (c *fakeContext) LookupTarget(node *graph.Node) (Target, bool) {
 	return target, ok
 }
 
+func (c *fakeContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) {
+	if c.nodeState == nil {
+		c.nodeState = make(map[*graph.Node]*vm.PersistentMap)
+	}
+	c.nodeState[node] = data
+}
+
+func (c *fakeContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool) {
+	data, ok := c.nodeState[node]
+	return data, ok
+}
+
 func (c *fakeContext) RunOnTarget(node *graph.Node, target Target, subGraph *graph.Graph) error {
 	c.runOn = append(c.runOn, node)
 	return c.runOnErr
@@ -138,7 +151,7 @@ func TestExecVarIdentity(t *testing.T) {
 
 func TestPublicAndPrivateVars(t *testing.T) {
 	pub := Namespace().PublicVars()
-	want := []string{"exec", "graph", "import", "with-cleanup", "run", "qemu-vm", "defnode", "py-rpc"}
+	want := []string{"exec", "graph", "import", "with-cleanup", "run", "qemu-vm", "defnode", "py-rpc", "resolve-node"}
 	if len(pub) != len(want) {
 		t.Fatalf("ent.core has %d public vars (%v), want %v", len(pub), keys(pub), want)
 	}
@@ -154,6 +167,7 @@ func TestPublicAndPrivateVars(t *testing.T) {
 		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
 		"graph?*", "node?*", "run-node",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
+		"resolve-node*",
 	}
 	for _, name := range priv {
 		v := Namespace().LookupLocal(vm.Symbol(name))
@@ -309,6 +323,27 @@ func TestRunNodeDispatchesExec(t *testing.T) {
 	}
 	if len(call.args) != 1 || call.args[0] != vm.Value(vm.String("date")) {
 		t.Errorf("RPC args = %v, want [date]", call.args)
+	}
+}
+
+func TestExecRunStoresResult(t *testing.T) {
+	ret := pmap(vm.String("stdout"), vm.String("hi"))
+	ctx := &fakeContext{ret: ret}
+	node := graph.New().Add(ExecVar(), vm.String("date"))
+	if err := RunNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	data, ok := ctx.LookupNodeData(node)
+	if !ok {
+		t.Fatal("exec did not store a runtime snapshot")
+	}
+	if got := data.ValueAt(vm.Keyword("result")); got != ret {
+		t.Fatalf("exec :result = %v, want the RPC result", got)
+	}
+	// The stored snapshot stays readable through resolve-node*.
+	resolved := resolveNodePrim(t, ctx, node)
+	if got := resolved.(vm.Lookup).ValueAt(vm.Keyword("result")); got != ret {
+		t.Fatalf("resolve-node* :result = %v, want the RPC result", got)
 	}
 }
 
@@ -870,6 +905,18 @@ func TestMarkingContextMarksEveryMethod(t *testing.T) {
 	if err := ctx.RunOnTarget(node, Target{}, graph.New()); !errors.Is(err, sentinel) {
 		t.Errorf("RunOnTarget err = %v", err)
 	}
+
+	// SetNodeData/LookupNodeData return no error; the wrapper must forward both
+	// to the inner context.
+	stored := vm.NewPersistentMap([]vm.Value{vm.Keyword("result"), vm.String("ok")})
+	ctx.SetNodeData(node, stored)
+	gotData, ok := ctx.LookupNodeData(node)
+	if !ok || gotData != stored {
+		t.Errorf("LookupNodeData = (%v, %v), want the stored map", gotData, ok)
+	}
+	if inner.nodeState[node] != stored {
+		t.Errorf("SetNodeData did not reach the inner context")
+	}
 }
 
 // --- qemu-vm surface validation (invoked directly, without a full load) ---
@@ -1000,15 +1047,20 @@ func TestQemuVMDefmethodInstallsOperatorAndRegistersTarget(t *testing.T) {
 
 	for _, state := range []string{"running", "stopped", "absent"} {
 		t.Run(state, func(t *testing.T) {
-			ctx := &fakeContext{ret: pmap(
+			ret := pmap(
 				vm.String("state"), vm.String(state),
 				vm.String("host"), vm.String("127.0.0.1"),
 				vm.String("port"), vm.MakeInt(2222),
 				vm.String("user"), vm.String("ent"),
 				vm.String("key_path"), vm.String("/k"),
-			)}
+			)
+			ctx := &fakeContext{ret: ret}
 			if err := RunNode(ctx, node); err != nil {
 				t.Fatalf("RunNode: %v", err)
+			}
+			resolved := resolveNodePrim(t, ctx, node)
+			if got := resolved.(vm.Lookup).ValueAt(vm.Keyword("result")); got != ret {
+				t.Fatalf("resolve-node* :result = %v, want the RPC result", got)
 			}
 			if len(ctx.ensured) != 1 || ctx.ensured[0] != wantOp {
 				t.Fatalf("EnsurePythonOp calls = %v, want [%s]", ctx.ensured, wantOp)

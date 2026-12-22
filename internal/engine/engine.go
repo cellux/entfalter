@@ -192,6 +192,7 @@ func newExecContext(open SessionFactory, s Session, reporter Reporter) *execCont
 		reporter:  reporter,
 		loadedOps: make(map[string]bool),
 		targets:   make(map[*graph.Node]core.Target),
+		nodeState: make(map[*graph.Node]*vm.PersistentMap),
 	}
 }
 
@@ -206,6 +207,10 @@ type execContext struct {
 	requestID int
 	loadedOps map[string]bool
 	targets   map[*graph.Node]core.Target
+	// nodeState holds each node's latest runtime snapshot, keyed by the
+	// canonical *graph.Node pointer. It lives on the context (never on the
+	// immutable Graph), so repeated runs of the same sub-graph stay isolated.
+	nodeState map[*graph.Node]*vm.PersistentMap
 }
 
 // run dispatches each node through ent.core/run-node strictly one at a time.
@@ -362,6 +367,28 @@ func (c *execContext) RegisterTarget(node *graph.Node, target core.Target) {
 func (c *execContext) LookupTarget(node *graph.Node) (core.Target, bool) {
 	target, ok := c.targets[node]
 	return target, ok
+}
+
+// SetNodeData records node's latest runtime data snapshot on this run's
+// context. A nil map becomes an empty override so it never falls back to the
+// node's load-time Data.
+func (c *execContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) {
+	if node == nil {
+		return
+	}
+	if data == nil {
+		data = vm.EmptyPersistentMap
+	}
+	c.nodeState[node] = data
+}
+
+// LookupNodeData returns node's runtime data snapshot, if one is recorded.
+func (c *execContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool) {
+	if node == nil {
+		return nil, false
+	}
+	data, ok := c.nodeState[node]
+	return data, ok
 }
 
 // RunOnTarget runs subGraph over SSH against one target, attributing every

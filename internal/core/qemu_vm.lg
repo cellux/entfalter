@@ -774,4 +774,4 @@
     (let [res (py-rpc ctx node #'qemu-vm-op (get node :cfg cfg))]
       (when (= "running" (get res "state"))
         (register-target* ctx node res))
-      res)))
+      (assoc node :result res))))

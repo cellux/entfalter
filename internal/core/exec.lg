@@ -39,4 +39,5 @@
   (prepare [node]
     (assoc node :cmd (normalize-exec-cmd cmd)))
   (run [ctx node]
-    (py-rpc ctx node #'exec-op (get node :cmd cmd))))
+    (let [res (py-rpc ctx node #'exec-op (get node :cmd cmd))]
+      (assoc node :result res))))

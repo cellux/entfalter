@@ -368,7 +368,10 @@ func TestExecuteUnregisteredOpSendsNoNodeRequest(t *testing.T) {
 // registered on ent.core/run-node executes without any engine changes.
 func TestExecuteCustomGoOp(t *testing.T) {
 	op, cleanup := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
-		return ctx.RPC(node, "custom-wire", node.Args)
+		if _, err := ctx.RPC(node, "custom-wire", node.Args); err != nil {
+			return vm.NIL, err
+		}
+		return nil, nil
 	})
 	defer cleanup()
 	g := graph.New()
@@ -852,4 +855,99 @@ func TestExecuteRunTargets(t *testing.T) {
 			t.Fatalf("err = %v, want an unregistered-target error", err)
 		}
 	})
+}
+
+// TestExecuteWithCleanupSharesNodeState verifies that a body node's runtime data
+// is visible to a cleanup node, because both sub-graphs run against the same
+// execution context.
+func TestExecuteWithCleanupSharesNodeState(t *testing.T) {
+	var writerNode *graph.Node
+	var got *vm.PersistentMap
+	var found bool
+	writer, unregisterW := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		ctx.SetNodeData(node, vm.NewPersistentMap([]vm.Value{vm.Keyword("fact"), vm.String("shared")}))
+		return nil, nil
+	})
+	defer unregisterW()
+	reader, unregisterR := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		got, found = ctx.LookupNodeData(writerNode)
+		return nil, nil
+	})
+	defer unregisterR()
+
+	body := graph.New()
+	writerNode = body.Add(writer)
+	cleanup := graph.New()
+	cleanup.Add(reader)
+
+	g := cleanupGraph(t, body, cleanup)
+	if err := Execute(&fakeSession{}, g, NewJSONLReporter(io.Discard)); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if !found {
+		t.Fatal("cleanup could not read the body node's runtime data")
+	}
+	if got.ValueAt(vm.Keyword("fact")) != vm.Value(vm.String("shared")) {
+		t.Fatalf("cleanup read fact = %v, want shared", got.ValueAt(vm.Keyword("fact")))
+	}
+}
+
+// TestExecuteRunTargetsIsolatesNodeState proves that each target run gets its own
+// execution context: the same sub-graph node re-executes with fresh runtime
+// state per target, and the immutable Graph node is never mutated.
+func TestExecuteRunTargetsIsolatesNodeState(t *testing.T) {
+	regOp, unregisterReg := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		ctx.RegisterTarget(node, core.Target{Host: "127.0.0.1", Port: 2222, User: "ent", IdentityFile: "/k"})
+		return nil, nil
+	})
+	defer unregisterReg()
+
+	counterOp, unregisterCounter := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		n := int64(0)
+		if data, ok := ctx.LookupNodeData(node); ok {
+			if v, ok := data.ValueAt(vm.Keyword("n")).(vm.Int); ok {
+				n = int64(v)
+			}
+		}
+		n++
+		ctx.SetNodeData(node, vm.NewPersistentMap([]vm.Value{vm.Keyword("n"), vm.MakeInt(int(n))}))
+		return nil, ctx.ReportNode(node, map[string]any{"n": n})
+	})
+	defer unregisterCounter()
+
+	sub := graph.New()
+	subNode := sub.Add(counterOp)
+
+	g := graph.New()
+	regA := g.Add(regOp)
+	regB := g.Add(regOp)
+	g.Add(coreVar(t, "run"), vm.NewArrayVector([]vm.Value{graph.WrapNode(regA), graph.WrapNode(regB)}), graph.WrapGraph(sub))
+
+	rep := newRecordingReporter()
+	if err := Execute(&fakeSession{}, g, rep); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	var perTarget []int64
+	for _, call := range rep.state.results {
+		if call.target == nil {
+			continue
+		}
+		if m, ok := call.result.(map[string]any); ok {
+			if n, ok := m["n"].(int64); ok {
+				perTarget = append(perTarget, n)
+			}
+		}
+	}
+	if len(perTarget) != 2 {
+		t.Fatalf("recorded %d per-target results, want 2 (%v)", len(perTarget), perTarget)
+	}
+	for i, n := range perTarget {
+		if n != 1 {
+			t.Fatalf("target %d saw counter n=%d, want 1 (state leaked between runs)", i, n)
+		}
+	}
+	if subNode.Data.RawCount() != 0 {
+		t.Fatalf("the immutable Graph node was mutated: %v", subNode.Data)
+	}
 }

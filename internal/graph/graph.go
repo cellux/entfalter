@@ -56,13 +56,24 @@ func (g *Graph) Append(n *Node) (*Node, error) {
 	if n == nil {
 		return nil, fmt.Errorf("graph: node is nil")
 	}
+	return g.AppendWithData(n, n.Data)
+}
+
+// AppendWithData registers a draft node (ID 0) in the graph with an explicit
+// data map, assigning it the next ID. It has the same validation as Append but
+// stores data instead of the node's own Data, so a defnode `prepare` that
+// returns an ent.node carrying an updated data override is committed intact.
+// A nil data map becomes vm.EmptyPersistentMap; the args slice is copied.
+func (g *Graph) AppendWithData(n *Node, data *vm.PersistentMap) (*Node, error) {
+	if n == nil {
+		return nil, fmt.Errorf("graph: node is nil")
+	}
 	if n.Op == nil {
 		return nil, fmt.Errorf("graph: node has no operator")
 	}
 	if n.ID != 0 {
 		return nil, fmt.Errorf("graph: node %d is already registered", n.ID)
 	}
-	data := n.Data
 	if data == nil {
 		data = vm.EmptyPersistentMap
 	}
@@ -133,6 +144,34 @@ func WrapNode(n *Node) vm.Value {
 	return &nodeValue{node: n}
 }
 
+// WrapNodeWithData returns the opaque ent.node value wrapping n with an
+// explicit immutable data override. It is how a runtime node snapshot is handed
+// back into the VM: the canonical *Node pointer is preserved, so unwrapping
+// still yields the node the graph registered. A nil node wraps as vm.NIL; a nil
+// data map becomes vm.EmptyPersistentMap, distinguishing an explicit empty
+// override from the data == nil fallback that WrapNode uses.
+func WrapNodeWithData(n *Node, data *vm.PersistentMap) vm.Value {
+	if n == nil {
+		return vm.NIL
+	}
+	if data == nil {
+		data = vm.EmptyPersistentMap
+	}
+	return &nodeValue{node: n, data: data}
+}
+
+// UnwrapNodeData extracts the effective immutable data map from a wrapped
+// ent.node value. It reports false for nil, vm.NIL, non-node values, and a
+// wrapper whose node is nil. The result is the explicit override when one is
+// present, otherwise the node's load-time Data (or an empty map).
+func UnwrapNodeData(v vm.Value) (*vm.PersistentMap, bool) {
+	nv, ok := v.(*nodeValue)
+	if !ok || nv == nil || nv.node == nil {
+		return nil, false
+	}
+	return nv.nodeData(), true
+}
+
 // UnwrapNode extracts the *Node from a wrapped ent.node value. It reports
 // false for nil, vm.NIL, non-node values, and a wrapper whose node is nil.
 func UnwrapNode(v vm.Value) (*Node, bool) {
@@ -195,21 +234,43 @@ var entGraphType vm.ValueType = &theEntGraphType{}
 // the graph node so a node can never be confused with a string or a sequential
 // collection.
 type nodeValue struct {
-	node *Node
+	node *Node             // canonical *Node pointer, preserved across Assoc/Dissoc
+	data *vm.PersistentMap // optional immutable override; nil falls back to node.Data
 }
 
 func (v *nodeValue) String() string     { return fmt.Sprintf("<ent.node %d>", v.node.ID) }
 func (v *nodeValue) Type() vm.ValueType { return entNodeType }
 func (v *nodeValue) Unbox() any         { return v }
-func (v *nodeValue) Hash() uint32       { return uint32(v.node.ID) }
+
+// Hash must stay derived from the canonical node ID and never call
+// (*vm.PersistentMap).Hash(): let-go v1.13.0's PersistentMap.Hash lazily writes
+// non-atomic _hash/_hasHash fields, which would race under -race when
+// concurrent engine.Run calls share a Graph. uint32(v.node.ID) preserves the
+// Equals => Hash invariant because equal nodes share the same pointer/ID.
+func (v *nodeValue) Hash() uint32 { return uint32(v.node.ID) }
+
 func (v *nodeValue) Equals(other vm.Value) bool {
 	o, ok := other.(*nodeValue)
-	return ok && o.node == v.node
+	if !ok {
+		return false
+	}
+	if v == nil || o == nil || v.node == nil || o.node == nil {
+		return v == o
+	}
+	return o.node == v.node && o.nodeData().Equals(v.nodeData())
 }
 
-// nodeData returns the node's data map, treating a nil map as empty.
+// nodeData returns the node's effective immutable data map: the explicit
+// override when present, otherwise the node's load-time Data (treating a nil
+// node or nil map as empty).
 func (v *nodeValue) nodeData() *vm.PersistentMap {
-	if v.node.Data == nil {
+	if v == nil {
+		return vm.EmptyPersistentMap
+	}
+	if v.data != nil {
+		return v.data
+	}
+	if v.node == nil || v.node.Data == nil {
 		return vm.EmptyPersistentMap
 	}
 	return v.node.Data
@@ -243,16 +304,14 @@ func (v *nodeValue) Contains(k vm.Value) vm.Boolean {
 // Assoc implements vm.Associative. It returns a new ent.node wrapping a
 // shallow-copied node with an updated data map; the receiver is never mutated.
 func (v *nodeValue) Assoc(k, val vm.Value) vm.Associative {
-	copy := *v.node
-	copy.Data = v.nodeData().Assoc(k, val).(*vm.PersistentMap)
-	return &nodeValue{node: &copy}
+	return &nodeValue{node: v.node, data: v.nodeData().Assoc(k, val).(*vm.PersistentMap)}
 }
 
-// Dissoc implements vm.Associative with the same copy-on-write discipline.
+// Dissoc implements vm.Associative with the same copy-on-write discipline. It
+// always yields a non-nil override, so removing the last prepared key cleanly
+// shadows load-time Data rather than falling back to it.
 func (v *nodeValue) Dissoc(k vm.Value) vm.Associative {
-	copy := *v.node
-	copy.Data = v.nodeData().Dissoc(k).(*vm.PersistentMap)
-	return &nodeValue{node: &copy}
+	return &nodeValue{node: v.node, data: v.nodeData().Dissoc(k).(*vm.PersistentMap)}
 }
 
 // entNodeType is the ValueType of nodeValue. It exists so error messages and

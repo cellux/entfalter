@@ -77,7 +77,9 @@ func TestDefnodePrepareAndRun(t *testing.T) {
 (py/define (adder-op a b) (return (+ a b)))
 (defnode adder [a b]
   (prepare [node] (assoc node :sum (+ a b)))
-  (run [ctx node] (py-rpc ctx node #'adder-op a b (:sum node))))`)
+  (run [ctx node]
+    (let [res (py-rpc ctx node #'adder-op a b (:sum node))]
+      (assoc node :result res))))`)
 	fn := nsFn(t, ns, "adder")
 	node := buildNode(t, fn, vm.Int(2), vm.Int(3))
 
@@ -123,7 +125,7 @@ func TestDefnodeSkipsTranspileWhenInstalled(t *testing.T) {
 	ns := evalNS(t, "coretest.defnode_installed", `
 (py/define (inst-op x) (return x))
 (defnode inst-node [x]
-  (run [ctx node] (py-rpc ctx node #'inst-op x)))`)
+  (run [ctx node] (assoc node :result (py-rpc ctx node #'inst-op x))))`)
 	node := buildNode(t, nsFn(t, ns, "inst-node"), vm.String("hi"))
 	opName, err := pygen.OpName(ns.LookupLocal(vm.Symbol("inst-op")))
 	if err != nil {
@@ -145,7 +147,7 @@ func TestDefnodeWithoutPrepare(t *testing.T) {
 	ns := evalNS(t, "coretest.defnode2", `
 (py/define (noop-op x) (return x))
 (defnode noop [x]
-  (run [ctx node] (py-rpc ctx node #'noop-op x)))`)
+  (run [ctx node] (assoc node :result (py-rpc ctx node #'noop-op x))))`)
 	node := buildNode(t, nsFn(t, ns, "noop"), vm.String("hi"))
 	if node.ID != 1 {
 		t.Fatalf("node ID = %d, want 1", node.ID)
@@ -167,8 +169,9 @@ func TestDefnodePrivateNameAndParamShadowing(t *testing.T) {
 (py/define (shadow-op x) (return x))
 (defnode ^:private draft [draft prepared args]
   (run [ctx node]
-    (let [args (list draft prepared args)]
-      (py-rpc ctx node #'shadow-op args))))`)
+    (let [args (list draft prepared args)
+          res (py-rpc ctx node #'shadow-op args)]
+      (assoc node :result res))))`)
 	opVar := ns.LookupLocal(vm.Symbol("draft"))
 	if opVar == nil {
 		t.Fatal("draft var missing")
@@ -311,5 +314,189 @@ func TestDefnodeRegisterMethodStillWins(t *testing.T) {
 	}
 	if !called {
 		t.Fatal("RegisterMethod override was not honored")
+	}
+}
+
+// resolveNodePrim invokes the private ent.core/resolve-node* primitive.
+func resolveNodePrim(t *testing.T, ctx ExecContext, node *graph.Node) vm.Value {
+	t.Helper()
+	v, err := primFn(t, "resolve-node*").Invoke([]vm.Value{wrapContext(ctx), graph.WrapNode(node)})
+	if err != nil {
+		t.Fatalf("resolve-node*: %v", err)
+	}
+	return v
+}
+
+func TestDefnodeRunStoresRuntimeData(t *testing.T) {
+	ns := evalNS(t, "coretest.runtime_data", `
+(py/define (noop-op x) (return x))
+(defnode storer [x]
+  (prepare [node] (assoc node :x x))
+  (run [ctx node] (assoc node :result :stored)))`)
+	node := buildNode(t, nsFn(t, ns, "storer"), vm.Int(1))
+
+	ctx := &fakeContext{}
+	if err := RunNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+
+	data, ok := ctx.LookupNodeData(node)
+	if !ok {
+		t.Fatal("run did not record runtime data")
+	}
+	if got := data.ValueAt(vm.Keyword("result")); got != vm.Value(vm.Keyword("stored")) {
+		t.Fatalf("runtime :result = %v, want :stored", got)
+	}
+	// The load-time prepare data stays on the canonical node and is preserved
+	// in the snapshot.
+	if got := data.ValueAt(vm.Keyword("x")); got != vm.Value(vm.Int(1)) {
+		t.Fatalf("runtime :x = %v, want 1", got)
+	}
+	if node.Data.ValueAt(vm.Keyword("result")) != vm.NIL {
+		t.Fatalf("run mutated node.Data: %v", node.Data)
+	}
+
+	// resolve-node* returns the stored snapshot.
+	resolved := resolveNodePrim(t, ctx, node)
+	if got, _ := graph.UnwrapNode(resolved); got != node {
+		t.Fatalf("resolve-node* lost canonical node identity")
+	}
+	rd, ok := graph.UnwrapNodeData(resolved)
+	if !ok || rd.ValueAt(vm.Keyword("result")) != vm.Value(vm.Keyword("stored")) {
+		t.Fatalf("resolve-node* data = %v, want :result :stored", rd)
+	}
+}
+
+func TestDefnodeRunNilLeavesStateUnchanged(t *testing.T) {
+	ns := evalNS(t, "coretest.runtime_nil", `
+(py/define (noop-op x) (return x))
+(defnode nils [x]
+  (run [ctx node] nil))`)
+	node := buildNode(t, nsFn(t, ns, "nils"), vm.Int(1))
+
+	ctx := &fakeContext{}
+	if err := RunNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ctx.LookupNodeData(node); ok {
+		t.Fatal("run returning nil recorded runtime data, want none")
+	}
+}
+
+func TestDefnodeRunDissocOverridesPrepareData(t *testing.T) {
+	ns := evalNS(t, "coretest.runtime_dissoc", `
+(py/define (noop-op x) (return x))
+(defnode dropper [x]
+  (prepare [node] (assoc node :k :v))
+  (run [ctx node] (dissoc node :k)))`)
+	node := buildNode(t, nsFn(t, ns, "dropper"), vm.Int(1))
+	if got := node.Data.ValueAt(vm.Keyword("k")); got != vm.Value(vm.Keyword("v")) {
+		t.Fatalf("prepared :k = %v, want :v", got)
+	}
+
+	ctx := &fakeContext{}
+	if err := RunNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	resolved := resolveNodePrim(t, ctx, node)
+	data, ok := graph.UnwrapNodeData(resolved)
+	if !ok {
+		t.Fatal("resolve-node* did not return a node with data")
+	}
+	if data == nil || data.RawCount() != 0 {
+		t.Fatalf("dissoc snapshot = %v, want a non-nil empty override", data)
+	}
+	if got := resolved.(vm.Lookup).ValueAt(vm.Keyword("k")); got != vm.NIL {
+		t.Fatalf("(get resolved :k) = %v, want nil (must not fall back to prepare data)", got)
+	}
+}
+
+func TestDefnodeRunRejectsNonNodeReturn(t *testing.T) {
+	ns := evalNS(t, "coretest.runtime_badret", `
+(py/define (noop-op x) (return x))
+(defnode badret [x]
+  (run [ctx node] "oops"))`)
+	node := buildNode(t, nsFn(t, ns, "badret"), vm.Int(1))
+
+	ctx := &fakeContext{}
+	err := RunNode(ctx, node)
+	if err == nil || !strings.Contains(err.Error(), "want ent.node or nil") {
+		t.Fatalf("err = %v, want a return-contract error", err)
+	}
+	if _, ok := ctx.LookupNodeData(node); ok {
+		t.Fatal("a rejected return value must not be recorded")
+	}
+}
+
+func TestDefnodeRunRejectsDifferentNode(t *testing.T) {
+	ns := evalNS(t, "coretest.runtime_other", `
+(defnode plain [x] (run [ctx node] nil))
+(defnode evil [n] (run [ctx node] n))`)
+	plain := buildNode(t, nsFn(t, ns, "plain"), vm.Int(1))
+	evil := buildNode(t, nsFn(t, ns, "evil"), graph.WrapNode(plain))
+
+	err := RunNode(&fakeContext{}, evil)
+	if err == nil || !strings.Contains(err.Error(), "returned a different node") {
+		t.Fatalf("err = %v, want a different-node error", err)
+	}
+}
+
+func TestDefnodeReRunReceivesStoredSnapshot(t *testing.T) {
+	ns := evalNS(t, "coretest.runtime_rerun", `
+(py/define (noop-op x) (return x))
+(defnode counter [x]
+  (run [ctx node]
+    (assoc node :n (inc (get node :n 0)))))`)
+	node := buildNode(t, nsFn(t, ns, "counter"), vm.Int(1))
+
+	ctx := &fakeContext{}
+	if err := RunNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunNode(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	data, ok := ctx.LookupNodeData(node)
+	if !ok {
+		t.Fatal("no runtime data after re-run")
+	}
+	if got := data.ValueAt(vm.Keyword("n")); got != vm.Value(vm.Int(2)) {
+		t.Fatalf("re-run :n = %v, want 2 (second run must see the first snapshot)", got)
+	}
+}
+
+func TestResolveNodeFallsBackToPrepareData(t *testing.T) {
+	ns := evalNS(t, "coretest.runtime_fallback", `
+(py/define (noop-op x) (return x))
+(defnode withpre [x]
+  (prepare [node] (assoc node :pre :p))
+  (run [ctx node] nil))`)
+	node := buildNode(t, nsFn(t, ns, "withpre"), vm.Int(1))
+
+	// Before any run, resolve-node* falls back to the prepare data.
+	ctx := &fakeContext{}
+	resolved := resolveNodePrim(t, ctx, node)
+	data, _ := graph.UnwrapNodeData(resolved)
+	if got := data.ValueAt(vm.Keyword("pre")); got != vm.Value(vm.Keyword("p")) {
+		t.Fatalf("fallback :pre = %v, want :p", got)
+	}
+	if got, _ := graph.UnwrapNode(resolved); got != node {
+		t.Fatal("fallback lost canonical node identity")
+	}
+}
+
+func TestResolveNodePrimValidation(t *testing.T) {
+	ctx := &fakeContext{}
+	node := graph.New().Add(ExecVar(), vm.String("x"))
+	fn := primFn(t, "resolve-node*")
+
+	if _, err := fn.Invoke([]vm.Value{graph.WrapNode(node)}); err == nil {
+		t.Error("resolve-node* accepted one argument")
+	}
+	if _, err := fn.Invoke([]vm.Value{vm.String("nope"), graph.WrapNode(node)}); err == nil {
+		t.Error("resolve-node* accepted a non-context first argument")
+	}
+	if _, err := fn.Invoke([]vm.Value{wrapContext(ctx), vm.String("nope")}); err == nil {
+		t.Error("resolve-node* accepted a non-node second argument")
 	}
 }

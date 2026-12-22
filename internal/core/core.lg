@@ -144,6 +144,13 @@
       (ensure-python-op* ctx wire-op (py/transpile-op op-var)))
     (apply rpc* ctx node wire-op args)))
 
+;; resolve-node returns the latest snapshot of `node` in `ctx`: any runtime
+;; data a previous `run` attached to it, or its load-time `prepare` data when no
+;; runtime data has been stored yet. Downstream nodes read it with normal Clojure
+;; lookup, e.g. (:result (resolve-node ctx prev)).
+(defn resolve-node [ctx node]
+  (resolve-node* ctx node))
+
 (defmethod run-node :default [ctx node]
   (let [op (node-op* node)
         run-fn (lookup-node-run* op)]

@@ -95,6 +95,7 @@ func registerPrimitives(ns *vm.Namespace) error {
 		"attach-node-run*":  attachNodeRun,
 		"lookup-node-run*":  lookupNodeRun,
 		"has-python-op?*":   hasPythonOpPrim,
+		"resolve-node*":     resolveNode,
 	}
 	for name, fn := range prims {
 		prim, err := vm.NativeFnType.Wrap(fn)
@@ -229,6 +230,8 @@ type ExecContext interface {
 	RunSubGraph(g *graph.Graph) error
 	RegisterTarget(node *graph.Node, target Target)
 	LookupTarget(node *graph.Node) (Target, bool)
+	SetNodeData(node *graph.Node, data *vm.PersistentMap)
+	LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool)
 	RunOnTarget(targetNode *graph.Node, target Target, subGraph *graph.Graph) error
 }
 
@@ -262,14 +265,43 @@ func RunNode(ctx ExecContext, node *graph.Node) (err error) {
 		return err
 	}
 
+	// Hand the node's latest runtime snapshot to `run` (falling back to its
+	// load-time prepare data), preserving the canonical node pointer.
+	var in vm.Value
+	if data, ok := ctx.LookupNodeData(node); ok {
+		in = graph.WrapNodeWithData(node, data)
+	} else {
+		in = graph.WrapNode(node)
+	}
+
 	defer vm.RecoverPanic(&err)
-	if _, err := mm.Invoke([]vm.Value{wrapContext(ctx), graph.WrapNode(node)}); err != nil {
+	ret, err := mm.Invoke([]vm.Value{wrapContext(ctx), in})
+	if err != nil {
 		if rpcErr, ok := findRPCError(err); ok {
 			return rpcErr
 		}
 		return err
 	}
-	return nil
+	return recordNodeReturn(ctx, node, ret)
+}
+
+// recordNodeReturn enforces the `run` return contract. A node's run clause must
+// return either nil (leave runtime data unchanged) or an ent.node for the node
+// currently executing (whose effective data becomes the node's runtime
+// snapshot). Anything else, including a different node, is a runtime error.
+func recordNodeReturn(ctx ExecContext, node *graph.Node, ret vm.Value) error {
+	if ret == nil || ret == vm.NIL {
+		return nil
+	}
+	if retNode, ok := graph.UnwrapNode(ret); ok {
+		if retNode != node {
+			return fmt.Errorf("core: node %d run returned a different node (node %d)", node.ID, retNode.ID)
+		}
+		data, _ := graph.UnwrapNodeData(ret)
+		ctx.SetNodeData(node, data)
+		return nil
+	}
+	return fmt.Errorf("core: node %d run returned %s, want ent.node or nil", node.ID, argType(ret))
 }
 
 // runNodeMultiFn looks up ent.core/run-node's current root value. The var's root
@@ -430,7 +462,11 @@ func commitNode(vs []vm.Value) (vm.Value, error) {
 	if state == nil || state.graph == nil {
 		return vm.NIL, fmt.Errorf("commit-node*: no load is active")
 	}
-	registered, err := state.graph.Append(node)
+	// A `prepare` clause may return an ent.node carrying an explicit data
+	// override (via Assoc/Dissoc), so read both the canonical node and the
+	// effective data and commit them together.
+	data, _ := graph.UnwrapNodeData(vs[1])
+	registered, err := state.graph.AppendWithData(node, data)
 	if err != nil {
 		return vm.NIL, err
 	}
@@ -492,6 +528,29 @@ func lookupNodeRun(vs []vm.Value) (vm.Value, error) {
 		return vm.NIL, nil
 	}
 	return val, nil
+}
+
+// resolveNode implements ent.core/resolve-node*: (resolve-node* ctx node). It
+// returns the node's latest snapshot in ctx (carrying runtime data attached by
+// an earlier `run`, or its load-time prepare data when none is stored yet),
+// always wrapping the canonical *Node pointer so downstream nodes and
+// register-target* keep exact node identity.
+func resolveNode(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 2 {
+		return vm.NIL, fmt.Errorf("resolve-node*: expected 2 arguments, got %d", len(vs))
+	}
+	ctx, ok := UnwrapContext(vs[0])
+	if !ok {
+		return vm.NIL, fmt.Errorf("resolve-node*: first argument is %s, want an execution context", argType(vs[0]))
+	}
+	node, ok := graph.UnwrapNode(vs[1])
+	if !ok {
+		return vm.NIL, fmt.Errorf("resolve-node*: second argument is %s, want an ent.node", argType(vs[1]))
+	}
+	if data, ok := ctx.LookupNodeData(node); ok {
+		return graph.WrapNodeWithData(node, data), nil
+	}
+	return graph.WrapNode(node), nil
 }
 
 // hasPythonOpPrim implements ent.core/has-python-op?*: (has-python-op?* ctx
@@ -1059,6 +1118,15 @@ func (c markingContext) RegisterTarget(node *graph.Node, target Target) {
 
 func (c markingContext) LookupTarget(node *graph.Node) (Target, bool) {
 	return c.inner.LookupTarget(node)
+}
+
+// SetNodeData and LookupNodeData return no error, so they forward unmarked.
+func (c markingContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) {
+	c.inner.SetNodeData(node, data)
+}
+
+func (c markingContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool) {
+	return c.inner.LookupNodeData(node)
 }
 
 func (c markingContext) RunOnTarget(targetNode *graph.Node, target Target, subGraph *graph.Graph) error {

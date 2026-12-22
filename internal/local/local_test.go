@@ -205,7 +205,8 @@ func TestUserEntPyNodeOverLocalSession(t *testing.T) {
 (defnode doubler [x]
   (prepare [node] (assoc node :x x))
   (run [ctx node]
-    (py-rpc ctx node #'main-op (get node :x x))))
+    (let [res (py-rpc ctx node #'main-op (get node :x x))]
+      (assoc node :result res))))
 
 (doubler 21)
 `)
@@ -224,5 +225,42 @@ func TestUserEntPyNodeOverLocalSession(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"cwd":`) {
 		t.Fatalf("output = %q, want the hoisted os import to have worked", out.String())
+	}
+}
+
+// TestResolveNodeOverLocalSession executes a two-node graph over a real python3
+// session where the second node reads the first node's runtime fact through
+// ent.core/resolve-node and passes it to a target-side operator.
+func TestResolveNodeOverLocalSession(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not available")
+	}
+	g, err := load.Source("resolve_node_user.ent", `
+(py/define (consume-op v)
+  (return {"seen" v}))
+
+(defnode producer [x]
+  (run [ctx node]
+    (assoc node :fact (str "fact-" x))))
+
+(defnode consumer [prev]
+  (run [ctx node]
+    (let [res (py-rpc ctx node #'consume-op (:fact (resolve-node ctx prev)))]
+      (assoc node :result res))))
+
+(consumer (producer 7))
+`)
+	if err != nil {
+		t.Fatalf("load.Source: %v", err)
+	}
+	var out bytes.Buffer
+	err = engine.Run(func() (engine.Session, error) {
+		return Start(python.Stub())
+	}, g, engine.NewJSONLReporter(&out))
+	if err != nil {
+		t.Fatalf("engine.Run: %v\noutput:\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), `"seen":"fact-7"`) {
+		t.Fatalf("output = %q, want the consumer to have received the producer's runtime fact", out.String())
 	}
 }

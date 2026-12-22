@@ -333,6 +333,22 @@ func TestNamingMultipleNamesError(t *testing.T) {
 	}
 }
 
+// TestAssocNodeBindingSharesIdentity proves the pointer-identity invariant end
+// to end: binding the result of (assoc node :k v) to a second name must still
+// refer to the same canonical graph node, so AssignNames rejects the duplicate.
+func TestAssocNodeBindingSharesIdentity(t *testing.T) {
+	_, err := Source("test.ent", `
+(def a (exec "x"))
+(def b (assoc a :extra 1))
+`)
+	if err == nil {
+		t.Fatal("expected a multiple-names error")
+	}
+	if !strings.Contains(err.Error(), "a, b") {
+		t.Errorf("error = %q, want it to list names a, b", err)
+	}
+}
+
 func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
 	for _, name := range []string{
 		"add-node*", "node-op*", "node-args*", "rpc*", "run-node",
@@ -340,6 +356,7 @@ func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
 		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
 		"graph?*", "node?*",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
+		"resolve-node*",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Source("test.ent", fmt.Sprintf("(%s)", name))
