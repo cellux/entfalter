@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -30,7 +31,9 @@ func primFn(t *testing.T, name string) vm.Fn {
 	return fn
 }
 
-// fakeContext records RPC calls and returns canned values.
+// fakeContext records RPC calls and returns canned values. It implements the
+// full ExecContext surface so it can drive both rpc* and the composition
+// primitives.
 type rpcCall struct {
 	node *graph.Node
 	op   string
@@ -41,11 +44,65 @@ type fakeContext struct {
 	calls []rpcCall
 	ret   vm.Value
 	err   error
+
+	ensured   []string
+	reported  []reportCall
+	subGraphs []*graph.Graph
+	runOn     []*graph.Node
+	targets   map[*graph.Node]Target
+
+	ensureErr error
+	reportErr error
+	runSubErr error
+	runOnErr  error
+
+	// subErrFor, when set, overrides runSubErr per sub-graph.
+	subErrFor func(g *graph.Graph) error
+}
+
+type reportCall struct {
+	node   *graph.Node
+	result any
 }
 
 func (c *fakeContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Value, error) {
 	c.calls = append(c.calls, rpcCall{node: node, op: op, args: append([]vm.Value(nil), args...)})
 	return c.ret, c.err
+}
+
+func (c *fakeContext) EnsurePythonOp(name, source string) error {
+	c.ensured = append(c.ensured, name)
+	return c.ensureErr
+}
+
+func (c *fakeContext) ReportNode(node *graph.Node, result any) error {
+	c.reported = append(c.reported, reportCall{node: node, result: result})
+	return c.reportErr
+}
+
+func (c *fakeContext) RunSubGraph(g *graph.Graph) error {
+	c.subGraphs = append(c.subGraphs, g)
+	if c.subErrFor != nil {
+		return c.subErrFor(g)
+	}
+	return c.runSubErr
+}
+
+func (c *fakeContext) RegisterTarget(node *graph.Node, target Target) {
+	if c.targets == nil {
+		c.targets = make(map[*graph.Node]Target)
+	}
+	c.targets[node] = target
+}
+
+func (c *fakeContext) LookupTarget(node *graph.Node) (Target, bool) {
+	target, ok := c.targets[node]
+	return target, ok
+}
+
+func (c *fakeContext) RunOnTarget(node *graph.Node, target Target, subGraph *graph.Graph) error {
+	c.runOn = append(c.runOn, node)
+	return c.runOnErr
 }
 
 func TestCoreInitializesEagerly(t *testing.T) {
@@ -73,15 +130,25 @@ func TestExecVarIdentity(t *testing.T) {
 	}
 }
 
-func TestOnlyExecIsPublic(t *testing.T) {
+func TestPublicAndPrivateVars(t *testing.T) {
 	pub := Namespace().PublicVars()
-	if len(pub) != 1 {
-		t.Fatalf("ent.core has %d public vars (%v), want only exec", len(pub), keys(pub))
+	want := []string{"exec", "graph", "import", "with-cleanup", "run", "qemu-vm"}
+	if len(pub) != len(want) {
+		t.Fatalf("ent.core has %d public vars (%v), want %v", len(pub), keys(pub), want)
 	}
-	if _, ok := pub[vm.Symbol("exec")]; !ok {
-		t.Fatalf("public vars = %v, want exec", keys(pub))
+	for _, name := range want {
+		if _, ok := pub[vm.Symbol(name)]; !ok {
+			t.Errorf("public vars = %v, want it to include %s", keys(pub), name)
+		}
 	}
-	for _, name := range []string{"add-node*", "node-op*", "node-args*", "rpc*", "run-node"} {
+
+	priv := []string{
+		"add-node*", "node-op*", "node-args*", "rpc*",
+		"active-base-dir*", "with-graph*", "import-file*", "with-cleanup*",
+		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
+		"graph?*", "node?*", "qemu-vm-py*", "run-node",
+	}
+	for _, name := range priv {
 		v := Namespace().LookupLocal(vm.Symbol(name))
 		if v == nil {
 			t.Fatalf("ent.core/%s is not defined", name)
@@ -419,4 +486,523 @@ func keys(m map[vm.Symbol]*vm.Var) []string {
 		out = append(out, string(k))
 	}
 	return out
+}
+
+// --- Load context and composition primitives ---
+
+func TestWithNestedLoadContext(t *testing.T) {
+	if err := WithNestedLoadContext(graph.New(), "", func() error { return nil }); err == nil {
+		t.Fatal("WithNestedLoadContext outside a load succeeded, want an error")
+	}
+
+	outer := graph.New()
+	inner := graph.New()
+	called := false
+	err := WithLoadContext(outer, "/outer", nil, func() error {
+		if dir, ok := activeBaseDir(); !ok || dir != "/outer" {
+			return fmt.Errorf("outer base dir = %q (ok=%v), want /outer", dir, ok)
+		}
+		if err := WithNestedLoadContext(inner, "/inner", func() error {
+			called = true
+			if dir, ok := activeBaseDir(); !ok || dir != "/inner" {
+				return fmt.Errorf("inner base dir = %q (ok=%v), want /inner", dir, ok)
+			}
+			if _, err := primFn(t, "add-node*").Invoke([]vm.Value{ExecVar(), vm.String("inner")}); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if dir, ok := activeBaseDir(); !ok || dir != "/outer" {
+			return fmt.Errorf("base dir not restored: %q (ok=%v)", dir, ok)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("nested callback was not called")
+	}
+	if inner.Len() != 1 {
+		t.Fatalf("inner graph has %d nodes, want 1", inner.Len())
+	}
+	if outer.Len() != 0 {
+		t.Fatalf("outer graph has %d nodes, want 0", outer.Len())
+	}
+}
+
+func TestActiveBaseDirPrim(t *testing.T) {
+	if _, err := primFn(t, "active-base-dir*").Invoke(nil); err == nil {
+		t.Fatal("active-base-dir* succeeded with no load")
+	}
+	err := WithLoadContext(graph.New(), "/base", nil, func() error {
+		v, err := primFn(t, "active-base-dir*").Invoke(nil)
+		if err != nil {
+			return err
+		}
+		if v != vm.Value(vm.String("/base")) {
+			return fmt.Errorf("active-base-dir* = %v, want /base", v)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWithGraphPrim(t *testing.T) {
+	outer := graph.New()
+	inner := graph.New()
+	fn, err := vm.NativeFnType.Wrap(func([]vm.Value) (vm.Value, error) {
+		if _, err := primFn(t, "add-node*").Invoke([]vm.Value{ExecVar(), vm.String("x")}); err != nil {
+			return vm.NIL, err
+		}
+		if _, err := primFn(t, "add-node*").Invoke([]vm.Value{ExecVar(), vm.String("y")}); err != nil {
+			return vm.NIL, err
+		}
+		return vm.NIL, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sub *graph.Graph
+	err = WithLoadContext(outer, "", nil, func() error {
+		v, err := primFn(t, "with-graph*").Invoke([]vm.Value{fn.(vm.Fn)})
+		if err != nil {
+			return err
+		}
+		sub, _ = graph.UnwrapGraph(v)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = inner
+	if sub == nil || sub.Len() != 2 {
+		t.Fatalf("with-graph* returned %v, want a 2-node graph", sub)
+	}
+	if outer.Len() != 0 {
+		t.Fatalf("outer graph has %d nodes, want 0", outer.Len())
+	}
+
+	if _, err := primFn(t, "with-graph*").Invoke([]vm.Value{fn.(vm.Fn)}); err == nil {
+		t.Fatal("with-graph* succeeded with no load")
+	}
+}
+
+func TestWithGraphPassesThroughImportedGraph(t *testing.T) {
+	imported := graph.New()
+	imported.Add(ExecVar(), vm.String("imported"))
+	fn, err := vm.NativeFnType.Wrap(func([]vm.Value) (vm.Value, error) {
+		return graph.WrapGraph(imported), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = WithActiveGraph(graph.New(), func() error {
+		v, err := primFn(t, "with-graph*").Invoke([]vm.Value{fn.(vm.Fn)})
+		if err != nil {
+			return err
+		}
+		got, ok := graph.UnwrapGraph(v)
+		if !ok || got != imported {
+			return fmt.Errorf("with-graph* = %v, want the imported graph", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWithCleanupPrim(t *testing.T) {
+	body := graph.New()
+	cleanup := graph.New()
+	err := WithActiveGraph(graph.New(), func() error {
+		v, err := primFn(t, "with-cleanup*").Invoke([]vm.Value{graph.WrapGraph(body), graph.WrapGraph(cleanup)})
+		if err != nil {
+			return err
+		}
+		node, ok := graph.UnwrapNode(v)
+		if !ok {
+			return fmt.Errorf("with-cleanup* did not return a node")
+		}
+		if node.Op.VarName() != "with-cleanup" {
+			return fmt.Errorf("op = %s, want with-cleanup", node.Op.VarName())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := primFn(t, "with-cleanup*").Invoke([]vm.Value{vm.String("x"), graph.WrapGraph(cleanup)}); err == nil {
+		t.Fatal("with-cleanup* accepted a non-graph body")
+	}
+}
+
+func TestRunWithCleanupDualFailureRules(t *testing.T) {
+	body := graph.New()
+	cleanup := graph.New()
+	plain := errors.New("plain")
+
+	cases := []struct {
+		name       string
+		bodyErr    error
+		cleanupErr error
+		wantNil    bool
+		wantIs     error
+		wantMsg    string
+	}{
+		{name: "both nil", wantNil: true},
+		{name: "body only", bodyErr: plain, wantIs: plain},
+		{name: "cleanup only", cleanupErr: plain, wantIs: plain},
+		{name: "both node failures", bodyErr: ErrNodeFailed, cleanupErr: ErrNodeFailed, wantIs: ErrNodeFailed},
+		{name: "body node failure cleanup plain", bodyErr: ErrNodeFailed, cleanupErr: plain, wantMsg: "cleanup failed after node failure"},
+		{name: "both plain", bodyErr: plain, cleanupErr: errors.New("other"), wantMsg: "cleanup failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &fakeContext{}
+			ctx.subErrFor = func(g *graph.Graph) error {
+				if g == body {
+					return tc.bodyErr
+				}
+				return tc.cleanupErr
+			}
+			v, err := primFn(t, "run-with-cleanup*").Invoke([]vm.Value{wrapContext(ctx), graph.WrapGraph(body), graph.WrapGraph(cleanup)})
+			_ = v
+			if tc.wantNil {
+				if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Fatalf("err = %v, want it to wrap %v", err, tc.wantIs)
+			}
+			if tc.name == "body node failure cleanup plain" && errors.Is(err, ErrNodeFailed) {
+				t.Fatalf("err = %v, must not be ErrNodeFailed", err)
+			}
+			if tc.wantMsg != "" && !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("err = %v, want %q", err, tc.wantMsg)
+			}
+			if len(ctx.subGraphs) != 2 {
+				t.Fatalf("RunSubGraph called %d times, want 2 (cleanup must always run)", len(ctx.subGraphs))
+			}
+		})
+	}
+}
+
+func TestEnsurePythonOpPrim(t *testing.T) {
+	ctx := &fakeContext{}
+	v, err := primFn(t, "ensure-python-op*").Invoke([]vm.Value{wrapContext(ctx), vm.String("qemu_vm"), vm.String("source")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != vm.NIL {
+		t.Fatalf("result = %v, want nil", v)
+	}
+	if len(ctx.ensured) != 1 || ctx.ensured[0] != "qemu_vm" {
+		t.Fatalf("ensured = %v", ctx.ensured)
+	}
+	if _, err := primFn(t, "ensure-python-op*").Invoke([]vm.Value{wrapContext(ctx), vm.String(""), vm.String("s")}); err == nil {
+		t.Fatal("empty name accepted")
+	}
+	if _, err := primFn(t, "ensure-python-op*").Invoke([]vm.Value{wrapContext(ctx), vm.String("n"), vm.String("")}); err == nil {
+		t.Fatal("empty source accepted")
+	}
+}
+
+func TestRegisterTargetPrim(t *testing.T) {
+	ctx := &fakeContext{}
+	node := graph.New().Add(ExecVar(), vm.String("x"))
+	target := vm.Map{
+		vm.String("host"):     vm.String("127.0.0.1"),
+		vm.String("port"):     vm.MakeInt(2222),
+		vm.String("user"):     vm.String("ent"),
+		vm.String("key_path"): vm.String("/k"),
+	}
+	if _, err := primFn(t, "register-target*").Invoke([]vm.Value{wrapContext(ctx), graph.WrapNode(node), target}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := ctx.targets[node]
+	if !ok || got.Host != "127.0.0.1" || got.Port != 2222 || got.User != "ent" || got.IdentityFile != "/k" {
+		t.Fatalf("target = %+v (ok=%v)", got, ok)
+	}
+
+	for name, bad := range map[string]vm.Map{
+		"missing host": {vm.String("port"): vm.MakeInt(1), vm.String("user"): vm.String("u"), vm.String("key_path"): vm.String("k")},
+		"port zero":    {vm.String("host"): vm.String("h"), vm.String("port"): vm.MakeInt(0), vm.String("user"): vm.String("u"), vm.String("key_path"): vm.String("k")},
+		"empty user":   {vm.String("host"): vm.String("h"), vm.String("port"): vm.MakeInt(1), vm.String("user"): vm.String(""), vm.String("key_path"): vm.String("k")},
+		"empty key":    {vm.String("host"): vm.String("h"), vm.String("port"): vm.MakeInt(1), vm.String("user"): vm.String("u"), vm.String("key_path"): vm.String("")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := primFn(t, "register-target*").Invoke([]vm.Value{wrapContext(ctx), graph.WrapNode(node), bad}); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestRunTargetsPrim(t *testing.T) {
+	ctx := &fakeContext{}
+	runNode := graph.New().Add(ExecVar(), vm.String("run"))
+	targetNode := graph.New().Add(ExecVar(), vm.String("vm"))
+	targetNode.Name = "vm"
+	ctx.RegisterTarget(targetNode, Target{Host: "127.0.0.1", Port: 2222, User: "ent", IdentityFile: "/k"})
+	sub := graph.New()
+
+	_, err := primFn(t, "run-targets*").Invoke([]vm.Value{
+		wrapContext(ctx),
+		graph.WrapNode(runNode),
+		vm.NewArrayVector([]vm.Value{graph.WrapNode(targetNode)}),
+		graph.WrapGraph(sub),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ctx.runOn) != 1 || ctx.runOn[0] != targetNode {
+		t.Fatalf("runOn = %v, want the target node", ctx.runOn)
+	}
+	if len(ctx.reported) != 1 {
+		t.Fatalf("reported %d times, want 1", len(ctx.reported))
+	}
+	result, ok := ctx.reported[0].result.(map[string]any)
+	if !ok {
+		t.Fatalf("result = %T", ctx.reported[0].result)
+	}
+	refs, ok := result["targets"].([]any)
+	if !ok || len(refs) != 1 {
+		t.Fatalf("targets = %#v", result["targets"])
+	}
+
+	// An unregistered target is rejected.
+	other := graph.New().Add(ExecVar(), vm.String("other"))
+	if _, err := primFn(t, "run-targets*").Invoke([]vm.Value{
+		wrapContext(ctx),
+		graph.WrapNode(runNode),
+		vm.NewArrayVector([]vm.Value{graph.WrapNode(other)}),
+		graph.WrapGraph(sub),
+	}); err == nil {
+		t.Fatal("unregistered target accepted")
+	}
+}
+
+func TestGraphAndNodePredicates(t *testing.T) {
+	g := graph.New()
+	node := g.Add(ExecVar(), vm.String("x"))
+	cases := []struct {
+		name    string
+		pred    string
+		val     vm.Value
+		wantYes bool
+	}{
+		{"graph yes", "graph?*", graph.WrapGraph(g), true},
+		{"graph no", "graph?*", graph.WrapNode(node), false},
+		{"node yes", "node?*", graph.WrapNode(node), true},
+		{"node no", "node?*", graph.WrapGraph(g), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := primFn(t, tc.pred).Invoke([]vm.Value{tc.val})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := vm.FALSE
+			if tc.wantYes {
+				want = vm.TRUE
+			}
+			if vm.Value(v) != want {
+				t.Fatalf("%s = %v, want %v", tc.pred, v, want)
+			}
+		})
+	}
+}
+
+func TestMarkingContextMarksEveryMethod(t *testing.T) {
+	sentinel := errors.New("marked")
+	inner := &fakeContext{
+		err:       sentinel,
+		ensureErr: sentinel,
+		reportErr: sentinel,
+		runSubErr: sentinel,
+		runOnErr:  sentinel,
+	}
+	ctx, ok := UnwrapContext(wrapContext(inner))
+	if !ok {
+		t.Fatal("UnwrapContext rejected a wrapped context")
+	}
+	node := graph.New().Add(ExecVar(), vm.String("x"))
+
+	if _, err := ctx.RPC(node, "op", nil); !errors.Is(err, sentinel) {
+		t.Errorf("RPC err = %v", err)
+	}
+	if err := ctx.EnsurePythonOp("n", "s"); !errors.Is(err, sentinel) {
+		t.Errorf("EnsurePythonOp err = %v", err)
+	}
+	if err := ctx.ReportNode(node, nil); !errors.Is(err, sentinel) {
+		t.Errorf("ReportNode err = %v", err)
+	}
+	if err := ctx.RunSubGraph(graph.New()); !errors.Is(err, sentinel) {
+		t.Errorf("RunSubGraph err = %v", err)
+	}
+	if err := ctx.RunOnTarget(node, Target{}, graph.New()); !errors.Is(err, sentinel) {
+		t.Errorf("RunOnTarget err = %v", err)
+	}
+}
+
+// --- qemu-vm surface validation (invoked directly, without a full load) ---
+
+func qemuVMFn(t *testing.T) vm.Fn {
+	t.Helper()
+	v := Namespace().LookupLocal(vm.Symbol("qemu-vm"))
+	if v == nil {
+		t.Fatal("ent.core/qemu-vm is not defined")
+	}
+	fn, ok := v.Root().(vm.Fn)
+	if !ok {
+		t.Fatalf("qemu-vm root is %T", v.Root())
+	}
+	return fn
+}
+
+func invokeQemuVM(t *testing.T, baseDir string, cfg vm.Value) (*graph.Node, error) {
+	t.Helper()
+	fn := qemuVMFn(t)
+	var built *graph.Node
+	err := WithLoadContext(graph.New(), baseDir, nil, func() error {
+		v, err := fn.Invoke([]vm.Value{cfg})
+		if err != nil {
+			return unwrapLispErr(err)
+		}
+		node, ok := graph.UnwrapNode(v)
+		if !ok {
+			return fmt.Errorf("qemu-vm returned %T, want ent.node", v)
+		}
+		built = node
+		return nil
+	})
+	return built, err
+}
+
+// unwrapLispErr flattens a let-go error chain into a plain Go error so tests can
+// assert on the message.
+func unwrapLispErr(err error) error {
+	return errors.New(err.Error())
+}
+
+// pmap builds a persistent map value, the representation .ent map literals use.
+func pmap(kvs ...vm.Value) vm.Value { return vm.NewPersistentMap(kvs) }
+
+func TestQemuVMValidation(t *testing.T) {
+	t.Run("valid defaults", func(t *testing.T) {
+		node, err := invokeQemuVM(t, "/base", pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("http://example.com/x.qcow2")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.Op.VarName() != "qemu-vm" {
+			t.Fatalf("op = %s", node.Op.VarName())
+		}
+		m, ok := asMapLike(node.Args[0])
+		if !ok {
+			t.Fatalf("normalized config = %T", node.Args[0])
+		}
+		want := map[string]any{
+			"name": "vm1", "state": "running", "image": "http://example.com/x.qcow2",
+			"memory": "1024M", "cpus": int64(2), "user": "ent",
+			"boot_timeout": int64(120), "cache_dir": nil, "state_dir": nil, "base_dir": "/base",
+		}
+		for k, w := range want {
+			got, _ := m.mapGet(k)
+			if intf := valueToGo(got); !reflect.DeepEqual(intf, w) {
+				t.Errorf("config[%q] = %#v, want %#v", k, intf, w)
+			}
+		}
+	})
+
+	t.Run("stopped does not require image", func(t *testing.T) {
+		if _, err := invokeQemuVM(t, "", pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("state"), vm.Keyword("stopped"))); err != nil {
+			t.Fatalf("stopped without image: %v", err)
+		}
+	})
+
+	for name, cfg := range map[string]vm.Value{
+		"non-map":          vm.String("x"),
+		"missing name":     pmap(vm.Keyword("image"), vm.String("i")),
+		"bad name":         pmap(vm.Keyword("name"), vm.String("bad name"), vm.Keyword("image"), vm.String("i")),
+		"missing image":    pmap(vm.Keyword("name"), vm.String("vm1")),
+		"unknown key":      pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("bogus"), vm.MakeInt(1)),
+		"bad state":        pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("state"), vm.Keyword("paused"), vm.Keyword("image"), vm.String("i")),
+		"bad cpus":         pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("cpus"), vm.MakeInt(0)),
+		"bad user":         pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("user"), vm.String("Bad")),
+		"bad boot timeout": pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("boot-timeout"), vm.MakeInt(-1)),
+		"bad cache dir":    pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("cache-dir"), vm.String("")),
+		"bad state dir":    pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("state-dir"), vm.String("")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := invokeQemuVM(t, "", cfg); err == nil {
+				t.Fatal("expected a validation error")
+			}
+		})
+	}
+}
+
+// valueToGo renders common let-go scalars for DeepEqual assertions.
+func valueToGo(v vm.Value) any {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case vm.String:
+		return string(x)
+	case vm.Int:
+		return int64(x)
+	}
+	if v == nil || v == vm.NIL {
+		return nil
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+func TestQemuVMDefmethodInstallsOperatorAndRegistersTarget(t *testing.T) {
+	node, err := invokeQemuVM(t, "/base", pmap(
+		vm.Keyword("name"), vm.String("vm1"),
+		vm.Keyword("image"), vm.String("image.qcow2"),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, state := range []string{"running", "stopped", "absent"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := &fakeContext{ret: pmap(
+				vm.String("state"), vm.String(state),
+				vm.String("host"), vm.String("127.0.0.1"),
+				vm.String("port"), vm.MakeInt(2222),
+				vm.String("user"), vm.String("ent"),
+				vm.String("key_path"), vm.String("/k"),
+			)}
+			if err := RunNode(ctx, node); err != nil {
+				t.Fatalf("RunNode: %v", err)
+			}
+			if len(ctx.ensured) != 1 || ctx.ensured[0] != "qemu_vm" {
+				t.Fatalf("EnsurePythonOp calls = %v, want [qemu_vm]", ctx.ensured)
+			}
+			if len(ctx.calls) != 1 || ctx.calls[0].op != "qemu_vm" {
+				t.Fatalf("RPC calls = %+v, want one qemu_vm call", ctx.calls)
+			}
+			target, registered := ctx.targets[node]
+			if wantRegistered := state == "running"; registered != wantRegistered {
+				t.Fatalf("target registered = %v, want %v", registered, wantRegistered)
+			}
+			if registered && (target.Host != "127.0.0.1" || target.Port != 2222 || target.IdentityFile != "/k") {
+				t.Fatalf("registered target = %+v", target)
+			}
+		})
+	}
 }

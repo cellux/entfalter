@@ -98,6 +98,54 @@ func UnwrapNode(v vm.Value) (*Node, bool) {
 	return nv.node, true
 }
 
+// WrapGraph returns the opaque ent.graph let-go value wrapping g. A nil graph
+// wraps as vm.NIL so a Go nil never crosses the VM boundary.
+func WrapGraph(g *Graph) vm.Value {
+	if g == nil {
+		return vm.NIL
+	}
+	return &graphValue{graph: g}
+}
+
+// UnwrapGraph extracts the *Graph from a wrapped ent.graph value. It reports
+// false for nil, vm.NIL, non-graph values, and a wrapper whose graph is nil.
+func UnwrapGraph(v vm.Value) (*Graph, bool) {
+	gv, ok := v.(*graphValue)
+	if !ok || gv == nil || gv.graph == nil {
+		return nil, false
+	}
+	return gv.graph, true
+}
+
+// graphValue is the opaque let-go value wrapping a sub-graph so a graph can
+// never be confused with a sequential collection of nodes.
+type graphValue struct {
+	graph *Graph
+}
+
+func (v *graphValue) String() string     { return fmt.Sprintf("<ent.graph %d>", v.graph.Len()) }
+func (v *graphValue) Type() vm.ValueType { return entGraphType }
+func (v *graphValue) Unbox() any         { return v }
+func (v *graphValue) Hash() uint32       { return uint32(v.graph.Len()) }
+func (v *graphValue) Equals(other vm.Value) bool {
+	o, ok := other.(*graphValue)
+	return ok && o.graph == v.graph
+}
+
+// entGraphType is the ValueType of graphValue. It exists so error messages and
+// equality read "ent.graph"; it intentionally cannot construct values from Go.
+type theEntGraphType struct{}
+
+func (t *theEntGraphType) String() string     { return t.Name() }
+func (t *theEntGraphType) Type() vm.ValueType { return vm.TypeType }
+func (t *theEntGraphType) Unbox() any         { return reflect.TypeFor[*theEntGraphType]() }
+func (t *theEntGraphType) Name() string       { return "ent.graph" }
+func (t *theEntGraphType) Box(any) (vm.Value, error) {
+	return vm.NIL, fmt.Errorf("ent.graph values cannot be boxed from Go")
+}
+
+var entGraphType vm.ValueType = &theEntGraphType{}
+
 // nodeValue is the opaque let-go value returned by node construction. It wraps
 // the graph node so a node can never be confused with a string or a sequential
 // collection.

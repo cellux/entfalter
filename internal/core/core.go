@@ -26,6 +26,12 @@ const NamespaceName = "ent.core"
 //go:embed core.lg
 var coreSrc string
 
+//go:embed qemu_vm.lg
+var qemuVMLg string
+
+//go:embed qemu_vm.py
+var qemuVMPy string
+
 // initErr is set if compiling the embedded ent.core source fails at init.
 var initErr error
 
@@ -34,8 +40,9 @@ func init() {
 }
 
 // initCore creates ent.core, installs the private primitives, and compiles the
-// embedded core.lg into it. It saves and restores rt.CurrentNS so package
-// initialization does not leave the runtime pointed at ent.core.
+// embedded core.lg followed by the self-contained qemu_vm.lg into it. It saves
+// and restores rt.CurrentNS so package initialization does not leave the
+// runtime pointed at ent.core.
 func initCore() error {
 	prev := rt.CurrentNS.Deref()
 	defer rt.CurrentNS.SetRoot(prev)
@@ -45,10 +52,19 @@ func initCore() error {
 		return err
 	}
 
-	ctx := compiler.NewCompiler(vm.NewConsts(), ns)
-	ctx.SetSource("ent.core/core.lg")
-	if _, _, err := ctx.CompileMultiple(strings.NewReader(coreSrc)); err != nil {
-		return fmt.Errorf("compiling ent.core/core.lg: %w", err)
+	// qemu-vm reads the embedded Python operator source through this private
+	// var; it is never bundled into internal/python/bootstrap.py.
+	ns.Def("qemu-vm-py*", vm.String(qemuVMPy)).SetPrivate()
+
+	for _, src := range []struct{ name, text string }{
+		{"ent.core/core.lg", coreSrc},
+		{"ent.core/qemu_vm.lg", qemuVMLg},
+	} {
+		ctx := compiler.NewCompiler(vm.NewConsts(), ns)
+		ctx.SetSource(src.name)
+		if _, _, err := ctx.CompileMultiple(strings.NewReader(src.text)); err != nil {
+			return fmt.Errorf("compiling %s: %w", src.name, err)
+		}
 	}
 	return nil
 }
@@ -56,10 +72,20 @@ func initCore() error {
 // registerPrimitives installs the private Go natives backing the node surface.
 func registerPrimitives(ns *vm.Namespace) error {
 	prims := map[string]func([]vm.Value) (vm.Value, error){
-		"add-node*":  addNode,
-		"node-op*":   nodeOp,
-		"node-args*": nodeArgs,
-		"rpc*":       rpc,
+		"add-node*":         addNode,
+		"node-op*":          nodeOp,
+		"node-args*":        nodeArgs,
+		"rpc*":              rpc,
+		"active-base-dir*":  activeBaseDirPrim,
+		"with-graph*":       withGraph,
+		"import-file*":      importFile,
+		"with-cleanup*":     withCleanup,
+		"ensure-python-op*": ensurePythonOp,
+		"register-target*":  registerTarget,
+		"run-targets*":      runTargets,
+		"run-with-cleanup*": runWithCleanup,
+		"graph?*":           graphPred,
+		"node?*":            nodePred,
 	}
 	for name, fn := range prims {
 		prim, err := vm.NativeFnType.Wrap(fn)
@@ -87,17 +113,35 @@ func ExecVar() *vm.Var {
 	return ns.LookupLocal(vm.Symbol("exec"))
 }
 
-// activeGraph is the graph appended to by add-node*. It is non-nil only for the
-// duration of a WithActiveGraph call; graphMu serializes callers while the
-// atomic pointer lets add-node* read it without re-entering the lock.
+// FileLoader loads a .ent file's graph relative to baseDir. internal/load
+// supplies the implementation; internal/core only invokes it, keeping the
+// package DAG acyclic.
+type FileLoader func(baseDir, relPath string) (*graph.Graph, error)
+
+// loadState is the active load pushed onto activeLoad for the duration of a
+// WithLoadContext call. It carries the graph appended to by add-node*, the base
+// directory used to resolve relative (import ...) paths, and the loader that
+// recursive imports use.
+type loadState struct {
+	graph   *graph.Graph
+	baseDir string
+	loader  FileLoader
+}
+
+// activeLoad is the current load. It is non-nil only for the duration of a
+// WithLoadContext or WithNestedLoadContext call; graphMu serializes top-level
+// callers while the atomic pointer lets add-node* and the path primitives read
+// it without re-entering the lock.
 var (
-	activeGraph atomic.Pointer[graph.Graph]
-	graphMu     sync.Mutex
+	activeLoad atomic.Pointer[loadState]
+	graphMu    sync.Mutex
 )
 
-// WithActiveGraph runs fn with g as the graph appended to by the add-node*
-// primitive. Calls are serialized; the active graph is always cleared.
-func WithActiveGraph(g *graph.Graph, fn func() error) error {
+// WithLoadContext runs fn with g as the graph appended to by add-node*, baseDir
+// as the base directory for relative imports, and loader as the recursive file
+// loader. Top-level calls are serialized by graphMu; the active load is always
+// cleared.
+func WithLoadContext(g *graph.Graph, baseDir string, loader FileLoader, fn func() error) error {
 	if g == nil {
 		return fmt.Errorf("core: active graph is nil")
 	}
@@ -106,9 +150,47 @@ func WithActiveGraph(g *graph.Graph, fn func() error) error {
 	}
 	graphMu.Lock()
 	defer graphMu.Unlock()
-	activeGraph.Store(g)
-	defer activeGraph.Store(nil)
+	prev := activeLoad.Swap(&loadState{graph: g, baseDir: baseDir, loader: loader})
+	defer activeLoad.Store(prev)
 	return fn()
+}
+
+// WithActiveGraph runs fn with g as the graph appended to by the add-node*
+// primitive. It is the loader-less convenience form of WithLoadContext.
+func WithActiveGraph(g *graph.Graph, fn func() error) error {
+	return WithLoadContext(g, "", nil, fn)
+}
+
+// WithNestedLoadContext swaps the active graph and base directory for the
+// duration of fn, keeping the current loader, and restores the previous values
+// afterwards. It never locks graphMu: it is called from inside an already-active
+// top-level load, so recursive (import ...) and nested (graph ...) calls cannot
+// deadlock. It reports an error when no load context is active, which also
+// protects the shared pointer from unsynchronized mutation under -race.
+func WithNestedLoadContext(g *graph.Graph, baseDir string, fn func() error) error {
+	if g == nil {
+		return fmt.Errorf("core: nested active graph is nil")
+	}
+	if fn == nil {
+		return fmt.Errorf("core: callback is nil")
+	}
+	prev := activeLoad.Load()
+	if prev == nil {
+		return fmt.Errorf("core: no load is active")
+	}
+	activeLoad.Store(&loadState{graph: g, baseDir: baseDir, loader: prev.loader})
+	defer activeLoad.Store(prev)
+	return fn()
+}
+
+// activeBaseDir returns the base directory of the current load, or "" when the
+// caller is not inside a load context.
+func activeBaseDir() (string, bool) {
+	state := activeLoad.Load()
+	if state == nil {
+		return "", false
+	}
+	return state.baseDir, true
 }
 
 // RPCContext executes one node over a transport. It is the opaque value passed
@@ -117,12 +199,41 @@ type RPCContext interface {
 	RPC(node *graph.Node, op string, args []vm.Value) (vm.Value, error)
 }
 
+// Target identifies one locally-hosted execution target (a running VM) that a
+// sub-graph can be run against. KeyPath is the identity file: it is named
+// "key_path" in the ent.core surface.
+type Target struct {
+	Host         string
+	Port         int
+	User         string
+	IdentityFile string
+}
+
+// ExecContext is the full execution surface available to node operators. It
+// extends RPCContext with per-session operator installation, reporting,
+// sub-graph execution, and target management.
+type ExecContext interface {
+	RPCContext
+	EnsurePythonOp(name, source string) error
+	ReportNode(node *graph.Node, result any) error
+	RunSubGraph(g *graph.Graph) error
+	RegisterTarget(node *graph.Node, target Target)
+	LookupTarget(node *graph.Node) (Target, bool)
+	RunOnTarget(targetNode *graph.Node, target Target, subGraph *graph.Graph) error
+}
+
+// ErrNodeFailed signals that a failing node response was reported and the run
+// must stop with a nonzero exit status. The caller must not print another error
+// for it. internal/engine re-exports this exact sentinel, so errors.Is is
+// compatible across both packages without an import cycle.
+var ErrNodeFailed = errors.New("node failed")
+
 // RunNode dispatches node through the ent.core/run-node multimethod. The
 // receiver is wrapped as an opaque ent.ctx value; rpc* unwraps it back.
 //
 // A Go error returned by RPCContext.RPC is recovered from the let-go error
 // chain and returned directly, preserving errors.Is/errors.As for callers.
-func RunNode(ctx RPCContext, node *graph.Node) (err error) {
+func RunNode(ctx ExecContext, node *graph.Node) (err error) {
 	if e := InitErr(); e != nil {
 		return e
 	}
@@ -233,11 +344,11 @@ func addNode(vs []vm.Value) (vm.Value, error) {
 	if op == nil {
 		return vm.NIL, fmt.Errorf("add-node*: operator must be a non-nil var")
 	}
-	g := activeGraph.Load()
-	if g == nil {
+	state := activeLoad.Load()
+	if state == nil || state.graph == nil {
 		return vm.NIL, fmt.Errorf("add-node*: no load is active")
 	}
-	return graph.WrapNode(g.Add(op, vs[1:]...)), nil
+	return graph.WrapNode(state.graph.Add(op, vs[1:]...)), nil
 }
 
 // nodeOp implements ent.core/node-op*: (node-op* node) -> the node's operator
@@ -267,6 +378,406 @@ func nodeArgs(vs []vm.Value) (vm.Value, error) {
 		return vm.NIL, fmt.Errorf("node-args*: argument is %s, want an ent.node", argType(vs[0]))
 	}
 	return vm.NewArrayVector(node.Args), nil
+}
+
+// coreVar returns a public ent.core var by name, or nil if it is not defined.
+func coreVar(name string) *vm.Var {
+	ns := Namespace()
+	if ns == nil {
+		return nil
+	}
+	return ns.LookupLocal(vm.Symbol(name))
+}
+
+// activeBaseDirPrim implements ent.core/active-base-dir*: it returns the base
+// directory of the current load as a vm.String.
+func activeBaseDirPrim(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 0 {
+		return vm.NIL, fmt.Errorf("active-base-dir*: expected 0 arguments, got %d", len(vs))
+	}
+	dir, ok := activeBaseDir()
+	if !ok {
+		return vm.NIL, fmt.Errorf("active-base-dir*: no load is active")
+	}
+	return vm.String(dir), nil
+}
+
+// withGraph implements ent.core/with-graph*: (with-graph* f) runs the zero-arg
+// thunk f inside a fresh nested graph and returns that graph. When f adds no
+// nodes and returns an ent.graph itself (the (graph (import ...)) case), that
+// value is passed through directly.
+func withGraph(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 1 {
+		return vm.NIL, fmt.Errorf("with-graph*: expected 1 argument, got %d", len(vs))
+	}
+	f, ok := vs[0].(vm.Fn)
+	if !ok {
+		return vm.NIL, fmt.Errorf("with-graph*: argument is %s, want a function", argType(vs[0]))
+	}
+	state := activeLoad.Load()
+	if state == nil {
+		return vm.NIL, fmt.Errorf("with-graph*: no load is active")
+	}
+
+	sub := graph.New()
+	var result vm.Value
+	err := WithNestedLoadContext(sub, state.baseDir, func() error {
+		v, err := f.Invoke(nil)
+		if err != nil {
+			return err
+		}
+		result = v
+		return nil
+	})
+	if err != nil {
+		return vm.NIL, err
+	}
+	if sub.Len() == 0 {
+		if inner, ok := graph.UnwrapGraph(result); ok {
+			return graph.WrapGraph(inner), nil
+		}
+	}
+	return graph.WrapGraph(sub), nil
+}
+
+// importFile implements ent.core/import-file*: (import-file* path). It resolves
+// path relative to the current load's base directory through the loader that
+// internal/load installed, and returns the imported graph.
+func importFile(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 1 {
+		return vm.NIL, fmt.Errorf("import-file*: expected 1 argument, got %d", len(vs))
+	}
+	path, ok := vs[0].(vm.String)
+	if !ok || path == "" {
+		return vm.NIL, fmt.Errorf("import-file*: argument is %s, want a non-empty string", argType(vs[0]))
+	}
+	state := activeLoad.Load()
+	if state == nil {
+		return vm.NIL, fmt.Errorf("import-file*: no load is active")
+	}
+	if state.loader == nil {
+		return vm.NIL, fmt.Errorf("import-file*: no file loader is available")
+	}
+	imported, err := state.loader(state.baseDir, string(path))
+	if err != nil {
+		return vm.NIL, err
+	}
+	return graph.WrapGraph(imported), nil
+}
+
+// withCleanup implements ent.core/with-cleanup*: (with-cleanup* body cleanup).
+// It validates both arguments are ent.graph values and appends a with-cleanup
+// node carrying them.
+func withCleanup(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 2 {
+		return vm.NIL, fmt.Errorf("with-cleanup*: expected 2 arguments, got %d", len(vs))
+	}
+	if _, ok := graph.UnwrapGraph(vs[0]); !ok {
+		return vm.NIL, fmt.Errorf("with-cleanup*: body is %s, want an ent.graph", argType(vs[0]))
+	}
+	if _, ok := graph.UnwrapGraph(vs[1]); !ok {
+		return vm.NIL, fmt.Errorf("with-cleanup*: cleanup is %s, want an ent.graph", argType(vs[1]))
+	}
+	op := coreVar("with-cleanup")
+	if op == nil {
+		return vm.NIL, fmt.Errorf("with-cleanup*: ent.core/with-cleanup is not defined")
+	}
+	return addNode([]vm.Value{op, vs[0], vs[1]})
+}
+
+// ensurePythonOp implements ent.core/ensure-python-op*: it installs a Python
+// operator into the current session exactly once.
+func ensurePythonOp(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 3 {
+		return vm.NIL, fmt.Errorf("ensure-python-op*: expected 3 arguments, got %d", len(vs))
+	}
+	ctx, ok := UnwrapContext(vs[0])
+	if !ok {
+		return vm.NIL, fmt.Errorf("ensure-python-op*: first argument is %s, want an execution context", argType(vs[0]))
+	}
+	name, ok := vs[1].(vm.String)
+	if !ok || name == "" {
+		return vm.NIL, fmt.Errorf("ensure-python-op*: second argument is %s, want a non-empty string", argType(vs[1]))
+	}
+	source, ok := vs[2].(vm.String)
+	if !ok || source == "" {
+		return vm.NIL, fmt.Errorf("ensure-python-op*: third argument is %s, want a non-empty string", argType(vs[2]))
+	}
+	if err := ctx.EnsurePythonOp(string(name), string(source)); err != nil {
+		return vm.NIL, err
+	}
+	return vm.NIL, nil
+}
+
+// registerTarget implements ent.core/register-target*: it validates a decoded
+// target map and records it against the given target node.
+func registerTarget(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 3 {
+		return vm.NIL, fmt.Errorf("register-target*: expected 3 arguments, got %d", len(vs))
+	}
+	ctx, ok := UnwrapContext(vs[0])
+	if !ok {
+		return vm.NIL, fmt.Errorf("register-target*: first argument is %s, want an execution context", argType(vs[0]))
+	}
+	node, ok := graph.UnwrapNode(vs[1])
+	if !ok {
+		return vm.NIL, fmt.Errorf("register-target*: second argument is %s, want an ent.node", argType(vs[1]))
+	}
+	mapper, ok := asMapLike(vs[2])
+	if !ok {
+		return vm.NIL, fmt.Errorf("register-target*: third argument is %s, want a map", argType(vs[2]))
+	}
+
+	host, err := stringField(mapper, "host")
+	if err != nil {
+		return vm.NIL, fmt.Errorf("register-target*: %w", err)
+	}
+	user, err := stringField(mapper, "user")
+	if err != nil {
+		return vm.NIL, fmt.Errorf("register-target*: %w", err)
+	}
+	key, err := stringField(mapper, "key_path")
+	if err != nil {
+		return vm.NIL, fmt.Errorf("register-target*: %w", err)
+	}
+	portVal, ok := mapper.mapGet("port")
+	if !ok {
+		return vm.NIL, fmt.Errorf("register-target*: map is missing %q", "port")
+	}
+	port, ok := portVal.(vm.Int)
+	if !ok || port <= 0 {
+		return vm.NIL, fmt.Errorf("register-target*: port is %s, want a positive integer", argType(portVal))
+	}
+
+	ctx.RegisterTarget(node, Target{Host: host, Port: int(port), User: user, IdentityFile: key})
+	return vm.NIL, nil
+}
+
+// runTargets implements ent.core/run-targets*: (run-targets* ctx node targets
+// sub-graph). It runs sub-graph sequentially against each target node, failing
+// fast, then reports the run.
+func runTargets(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 4 {
+		return vm.NIL, fmt.Errorf("run-targets*: expected 4 arguments, got %d", len(vs))
+	}
+	ctx, ok := UnwrapContext(vs[0])
+	if !ok {
+		return vm.NIL, fmt.Errorf("run-targets*: first argument is %s, want an execution context", argType(vs[0]))
+	}
+	node, ok := graph.UnwrapNode(vs[1])
+	if !ok {
+		return vm.NIL, fmt.Errorf("run-targets*: second argument is %s, want an ent.node", argType(vs[1]))
+	}
+	targets, err := seqValues(vs[2])
+	if err != nil {
+		return vm.NIL, fmt.Errorf("run-targets*: targets: %w", err)
+	}
+	subGraph, ok := graph.UnwrapGraph(vs[3])
+	if !ok {
+		return vm.NIL, fmt.Errorf("run-targets*: fourth argument is %s, want an ent.graph", argType(vs[3]))
+	}
+
+	refs := make([]any, 0, len(targets))
+	for _, tv := range targets {
+		targetNode, ok := graph.UnwrapNode(tv)
+		if !ok {
+			return vm.NIL, fmt.Errorf("run-targets*: target element is %s, want an ent.node", argType(tv))
+		}
+		target, ok := ctx.LookupTarget(targetNode)
+		if !ok {
+			return vm.NIL, fmt.Errorf("run-targets*: target node %d is not registered", targetNode.ID)
+		}
+		if err := ctx.RunOnTarget(targetNode, target, subGraph); err != nil {
+			return vm.NIL, err
+		}
+		ref := map[string]any{"id": targetNode.ID}
+		if targetNode.Name != "" {
+			ref["name"] = targetNode.Name
+		}
+		refs = append(refs, ref)
+	}
+
+	if err := ctx.ReportNode(node, map[string]any{"targets": refs, "status": 0}); err != nil {
+		return vm.NIL, err
+	}
+	return vm.NIL, nil
+}
+
+// runWithCleanup implements ent.core/run-with-cleanup*: it runs body and then
+// always runs cleanup against the same execution context, applying the
+// dual-failure precedence rule.
+func runWithCleanup(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 3 {
+		return vm.NIL, fmt.Errorf("run-with-cleanup*: expected 3 arguments, got %d", len(vs))
+	}
+	ctx, ok := UnwrapContext(vs[0])
+	if !ok {
+		return vm.NIL, fmt.Errorf("run-with-cleanup*: first argument is %s, want an execution context", argType(vs[0]))
+	}
+	body, ok := graph.UnwrapGraph(vs[1])
+	if !ok {
+		return vm.NIL, fmt.Errorf("run-with-cleanup*: second argument is %s, want an ent.graph", argType(vs[1]))
+	}
+	cleanup, ok := graph.UnwrapGraph(vs[2])
+	if !ok {
+		return vm.NIL, fmt.Errorf("run-with-cleanup*: third argument is %s, want an ent.graph", argType(vs[2]))
+	}
+
+	bodyErr := ctx.RunSubGraph(body)
+	cleanupErr := ctx.RunSubGraph(cleanup)
+	return vm.NIL, markRPCError(combineCleanupErrors(bodyErr, cleanupErr))
+}
+
+// combineCleanupErrors applies the with-cleanup error precedence rule. The
+// subtle case is a body that already emitted its failing JSONL line
+// (ErrNodeFailed) followed by a cleanup failure that did NOT: the cleanup
+// error must be surfaced and must NOT be wrapped in ErrNodeFailed, so main
+// prints it instead of silently hiding a leaked resource.
+func combineCleanupErrors(bodyErr, cleanupErr error) error {
+	switch {
+	case bodyErr == nil && cleanupErr == nil:
+		return nil
+	case bodyErr != nil && cleanupErr == nil:
+		return bodyErr
+	case bodyErr == nil && cleanupErr != nil:
+		return cleanupErr
+	}
+
+	bodyFailed := errors.Is(bodyErr, ErrNodeFailed)
+	cleanupFailed := errors.Is(cleanupErr, ErrNodeFailed)
+	switch {
+	case bodyFailed && cleanupFailed:
+		return bodyErr
+	case bodyFailed:
+		return fmt.Errorf("cleanup failed after node failure: %w", cleanupErr)
+	default:
+		return errors.Join(bodyErr, fmt.Errorf("cleanup failed: %w", cleanupErr))
+	}
+}
+
+// graphPred implements ent.core/graph?*.
+func graphPred(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 1 {
+		return vm.NIL, fmt.Errorf("graph?*: expected 1 argument, got %d", len(vs))
+	}
+	if _, ok := graph.UnwrapGraph(vs[0]); ok {
+		return vm.TRUE, nil
+	}
+	return vm.FALSE, nil
+}
+
+// nodePred implements ent.core/node?*.
+func nodePred(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 1 {
+		return vm.NIL, fmt.Errorf("node?*: expected 1 argument, got %d", len(vs))
+	}
+	if _, ok := graph.UnwrapNode(vs[0]); ok {
+		return vm.TRUE, nil
+	}
+	return vm.FALSE, nil
+}
+
+// mapLike is a small adapter over let-go's map representations used by
+// register-target*.
+type mapLike interface {
+	mapGet(key string) (vm.Value, bool)
+	mapLen() int
+}
+
+type mapLikeValue struct{ v vm.Value }
+
+func (m mapLikeValue) mapGet(key string) (vm.Value, bool) {
+	switch x := m.v.(type) {
+	case vm.Map:
+		v, ok := x[vm.String(key)]
+		return v, ok
+	case *vm.PersistentMap:
+		v := x.ValueAt(vm.String(key))
+		return v, v != nil && v != vm.NIL
+	case *vm.SortedMap:
+		v := x.ValueAt(vm.String(key))
+		return v, v != nil && v != vm.NIL
+	default:
+		return nil, false
+	}
+}
+
+func (m mapLikeValue) mapLen() int {
+	switch x := m.v.(type) {
+	case vm.Map:
+		return len(x)
+	case *vm.PersistentMap:
+		return x.RawCount()
+	case *vm.SortedMap:
+		return x.RawCount()
+	default:
+		return 0
+	}
+}
+
+func asMapLike(v vm.Value) (mapLike, bool) {
+	if v == nil || v == vm.NIL {
+		return nil, false
+	}
+	switch v.(type) {
+	case vm.Map, *vm.PersistentMap, *vm.SortedMap:
+		return mapLikeValue{v: v}, true
+	default:
+		return nil, false
+	}
+}
+
+// stringField reads a required non-empty string field from a target map.
+func stringField(m mapLike, key string) (string, error) {
+	val, ok := m.mapGet(key)
+	if !ok {
+		return "", fmt.Errorf("map is missing %q", key)
+	}
+	s, ok := val.(vm.String)
+	if !ok || s == "" {
+		return "", fmt.Errorf("%s is %s, want a non-empty string", key, argType(val))
+	}
+	return string(s), nil
+}
+
+// seqValues materializes an ordered sequential collection into a slice,
+// rejecting maps, sets, records, and opaque values.
+func seqValues(v vm.Value) ([]vm.Value, error) {
+	if v == nil || v == vm.NIL {
+		return nil, fmt.Errorf("expected a sequential collection, got nil")
+	}
+	var seq vm.Seq
+	switch x := v.(type) {
+	case vm.ArrayVector:
+		return append([]vm.Value(nil), x...), nil
+	case vm.PersistentVector:
+		seq = x.Seq()
+	case *vm.PersistentVector:
+		seq = x.Seq()
+	case *vm.List:
+		seq = x
+	case *vm.Cons:
+		seq = x
+	case *vm.LazySeq:
+		seq = x.Resolve()
+	case *vm.Range:
+		seq = x
+	default:
+		return nil, fmt.Errorf("expected a sequential collection, got %s", argType(v))
+	}
+	var out []vm.Value
+	for s := seq; s != nil && s != vm.EmptyList; {
+		if c, ok := s.(vm.Counted); ok && c.RawCount() == 0 {
+			break
+		}
+		if ls, ok := s.(*vm.LazySeq); ok {
+			s = ls.Resolve()
+			continue
+		}
+		out = append(out, s.First())
+		s = s.Next()
+	}
+	return out, nil
 }
 
 // rpcError marks a Go error returned by RPCContext.RPC so RunNode can recover
@@ -309,20 +820,38 @@ func rpc(vs []vm.Value) (vm.Value, error) {
 	return val, nil
 }
 
+// maxErrorDepth bounds error-chain traversal so a pathological or cyclic chain
+// cannot exhaust the stack.
+const maxErrorDepth = 1000
+
 // findRPCError traverses mixed let-go (lgerrors.Error.GetCause) and Go
-// (errors.Unwrap) error chains looking for an *rpcError marker.
+// (errors.Unwrap / Unwrap []error) error chains looking for an *rpcError
+// marker. Multi-error chains (errors.Join) are searched in order. Traversal is
+// depth-bounded rather than tracked in a set, so it never needs to compare
+// opaque error values (which may not be comparable).
 func findRPCError(err error) (error, bool) {
-	for err != nil {
-		if re, ok := err.(*rpcError); ok {
-			return re.err, true
-		}
-		if le, ok := err.(lgerrors.Error); ok && le.GetCause() != nil {
-			err = le.GetCause()
-			continue
-		}
-		err = errors.Unwrap(err)
+	return findRPCErrorDepth(err, 0)
+}
+
+func findRPCErrorDepth(err error, depth int) (error, bool) {
+	if err == nil || depth > maxErrorDepth {
+		return nil, false
 	}
-	return nil, false
+	if re, ok := err.(*rpcError); ok {
+		return re.err, true
+	}
+	if le, ok := err.(lgerrors.Error); ok && le.GetCause() != nil {
+		return findRPCErrorDepth(le.GetCause(), depth+1)
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, inner := range multi.Unwrap() {
+			if found, ok := findRPCErrorDepth(inner, depth+1); ok {
+				return found, true
+			}
+		}
+		return nil, false
+	}
+	return findRPCErrorDepth(errors.Unwrap(err), depth+1)
 }
 
 // argType names a value's type for internal errors, tolerating Go nil and
@@ -341,21 +870,31 @@ func argType(v vm.Value) string {
 	return fmt.Sprintf("%T", v)
 }
 
-// markingContext adapts an RPCContext so errors returned via RPC are marked
-// with *rpcError and (nil, nil) returns are normalized to (vm.NIL, nil),
-// whether RPC is called through the Lisp rpc* primitive or directly from a
-// Go-registered vm.Fn method after UnwrapContext.
+// markRPCError wraps err in *rpcError unless it is already marked.
+func markRPCError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := err.(*rpcError); ok {
+		return err
+	}
+	return &rpcError{err: err}
+}
+
+// markingContext adapts an ExecContext so every error returned by an
+// error-returning method is marked with *rpcError, and (nil, nil) returns from
+// RPC are normalized to (vm.NIL, nil). The marking is what lets RunNode
+// recover Go errors (ErrNodeFailed, reporter errors, transport errors) after
+// they traverse let-go's VM wrappers, whether the method is reached through a
+// Lisp primitive or directly from a Go-registered vm.Fn method.
 type markingContext struct {
-	inner RPCContext
+	inner ExecContext
 }
 
 func (c markingContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Value, error) {
 	val, err := c.inner.RPC(node, op, args)
 	if err != nil {
-		if _, ok := err.(*rpcError); !ok {
-			err = &rpcError{err: err}
-		}
-		return vm.NIL, err
+		return vm.NIL, markRPCError(err)
 	}
 	if val == nil {
 		return vm.NIL, nil
@@ -363,22 +902,47 @@ func (c markingContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Va
 	return val, nil
 }
 
-// ctxValue is the opaque let-go value wrapping an RPCContext.
+func (c markingContext) EnsurePythonOp(name, source string) error {
+	return markRPCError(c.inner.EnsurePythonOp(name, source))
+}
+
+func (c markingContext) ReportNode(node *graph.Node, result any) error {
+	return markRPCError(c.inner.ReportNode(node, result))
+}
+
+func (c markingContext) RunSubGraph(g *graph.Graph) error {
+	return markRPCError(c.inner.RunSubGraph(g))
+}
+
+func (c markingContext) RegisterTarget(node *graph.Node, target Target) {
+	c.inner.RegisterTarget(node, target)
+}
+
+func (c markingContext) LookupTarget(node *graph.Node) (Target, bool) {
+	return c.inner.LookupTarget(node)
+}
+
+func (c markingContext) RunOnTarget(targetNode *graph.Node, target Target, subGraph *graph.Graph) error {
+	return markRPCError(c.inner.RunOnTarget(targetNode, target, subGraph))
+}
+
+// ctxValue is the opaque let-go value wrapping an ExecContext.
 type ctxValue struct {
-	ctx RPCContext
+	ctx ExecContext
 }
 
 // wrapContext boxes ctx as an opaque ent.ctx value.
-func wrapContext(ctx RPCContext) vm.Value {
+func wrapContext(ctx ExecContext) vm.Value {
 	if ctx == nil {
 		return &ctxValue{}
 	}
 	return &ctxValue{ctx: markingContext{inner: ctx}}
 }
 
-// UnwrapContext extracts the RPCContext from a wrapped ent.ctx value, reporting
-// false for nil, vm.NIL, non-context values, and a wrapper with a nil context.
-func UnwrapContext(v vm.Value) (RPCContext, bool) {
+// UnwrapContext extracts the ExecContext from a wrapped ent.ctx value,
+// reporting false for nil, vm.NIL, non-context values, and a wrapper with a
+// nil context.
+func UnwrapContext(v vm.Value) (ExecContext, bool) {
 	cv, ok := v.(*ctxValue)
 	if !ok || cv == nil || cv.ctx == nil {
 		return nil, false

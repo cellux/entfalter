@@ -21,8 +21,9 @@ import (
 
 // loadMu serializes evaluation. let-go keeps process-global runtime state (the
 // current namespace, the *out* dynamic-binding stack, the namespace registry),
-// so concurrent load.Source calls must not interleave. Separate calls still get
-// distinct graphs; they simply evaluate one at a time.
+// so concurrent load.Source calls must not interleave. Recursive imports happen
+// under the same lock (load.Source holds it for the whole top-level load) and
+// must never re-acquire it.
 var loadMu sync.Mutex
 
 // scriptNSPrefix namespaces every loaded .ent file as ent.scripts.<NAME>,
@@ -30,13 +31,65 @@ var loadMu sync.Mutex
 // namespaces.
 const scriptNSPrefix = "ent.scripts."
 
+// loadFrame is one active top-level load or import on the import stack.
+type loadFrame struct {
+	// path is the canonical absolute path used for cycle detection. It may be
+	// empty when a file is loaded from memory without a usable path.
+	path string
+	// ns is the active ent.scripts.<NAME> namespace name.
+	ns string
+}
+
+// loadSession tracks the active import stack for one top-level load. Because
+// loadMu is held for the whole top-level load, it needs no lock of its own.
+type loadSession struct {
+	frames []loadFrame
+}
+
+func (s *loadSession) push(f loadFrame) { s.frames = append(s.frames, f) }
+func (s *loadSession) pop()             { s.frames = s.frames[:len(s.frames)-1] }
+
+func (s *loadSession) findPath(path string) (int, bool) {
+	if path == "" {
+		return 0, false
+	}
+	for i, f := range s.frames {
+		if f.path == path {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (s *loadSession) findNS(ns string) (int, bool) {
+	for i, f := range s.frames {
+		if f.ns == ns {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// pathChain renders the active import stack plus the offending path for a
+// cycle error.
+func (s *loadSession) pathChain(path string) string {
+	names := make([]string, 0, len(s.frames)+1)
+	for _, f := range s.frames {
+		names = append(names, filepath.Base(f.path))
+	}
+	names = append(names, filepath.Base(path))
+	return strings.Join(names, " -> ")
+}
+
 // File reads, evaluates, and returns the graph for a let-go .ent file.
 func File(path string) (*graph.Graph, error) {
-	src, err := os.ReadFile(path)
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, err
+		abs = path
 	}
-	return Source(path, string(src))
+	loadMu.Lock()
+	defer loadMu.Unlock()
+	return loadFileLocked(abs, abs, &loadSession{}, false)
 }
 
 // Source evaluates let-go source in the script namespace derived from filename
@@ -46,10 +99,27 @@ func File(path string) (*graph.Graph, error) {
 func Source(filename, src string) (*graph.Graph, error) {
 	loadMu.Lock()
 	defer loadMu.Unlock()
-	return source(filename, src)
+	canonical, err := filepath.Abs(filename)
+	if err != nil {
+		canonical = filename
+	}
+	return sourceLocked(filename, src, filepath.Dir(filename), canonical, &loadSession{}, false)
 }
 
-func source(filename, src string) (g *graph.Graph, err error) {
+// loadFileLocked reads and evaluates an already-resolved file. It must be
+// called with loadMu held and never acquires it itself.
+func loadFileLocked(absPath, displayPath string, sess *loadSession, nested bool) (*graph.Graph, error) {
+	src, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil, withFile(displayPath, err)
+	}
+	return sourceLocked(displayPath, string(src), filepath.Dir(absPath), absPath, sess, nested)
+}
+
+// sourceLocked evaluates src for filename and returns its graph. nested
+// selects the nested load-context form so recursive imports do not re-lock
+// graphMu; top-level entries pass false.
+func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, nested bool) (g *graph.Graph, err error) {
 	if err := core.InitErr(); err != nil {
 		return nil, err
 	}
@@ -98,24 +168,40 @@ func source(filename, src string) (g *graph.Graph, err error) {
 		defer out.PopBinding()
 	}
 
-	// Let-go's CompileMultiple treats end-of-input mid-form as a clean stop
-	// (REPL semantics), so an unclosed form would silently truncate the file.
-	// Pre-validate with the code reader (NewLispReader, not the EDN data
-	// reader) so valid code literals like #{(exec "x") (exec "x")} pass while
-	// incomplete forms and stray closing delimiters fail cleanly.
-	if perr := validateSyntax(filename, src); perr != nil {
-		return nil, perr
+	// Track this load on the import stack for cycle and namespace-collision
+	// detection. The frame is popped when evaluation finishes.
+	sess.push(loadFrame{path: canonical, ns: nsName})
+	defer sess.pop()
+
+	// The loader resolves (import relPath) against the importing file's base
+	// directory and evaluates the target under the same lock.
+	loader := func(baseDir, relPath string) (*graph.Graph, error) {
+		return importLocked(baseDir, relPath, sess)
 	}
 
-	ctx := compiler.NewCompiler(vm.NewConsts(), ns)
-	ctx.SetSource(filename)
-
-	runErr := core.WithActiveGraph(g, func() error {
+	evaluate := func() error {
+		// Let-go's CompileMultiple treats end-of-input mid-form as a clean stop
+		// (REPL semantics), so an unclosed form would silently truncate the
+		// file. Pre-validate with the code reader (NewLispReader, not the EDN
+		// data reader) so valid code literals like #{(exec "x") (exec "x")}
+		// pass while incomplete forms and stray closing delimiters fail.
+		if perr := validateSyntax(filename, src); perr != nil {
+			return perr
+		}
+		ctx := compiler.NewCompiler(vm.NewConsts(), ns)
+		ctx.SetSource(filename)
 		return rt.WithFile(filename, func() error {
 			_, _, cerr := ctx.CompileMultiple(strings.NewReader(src))
 			return cerr
 		})
-	})
+	}
+
+	var runErr error
+	if nested {
+		runErr = core.WithNestedLoadContext(g, baseDir, evaluate)
+	} else {
+		runErr = core.WithLoadContext(g, baseDir, loader, evaluate)
+	}
 	if runErr != nil {
 		return nil, runErr
 	}
@@ -136,6 +222,45 @@ func source(filename, src string) (g *graph.Graph, err error) {
 		return nil, err
 	}
 	return g, nil
+}
+
+// importLocked resolves and evaluates one (import relPath) call. It must be
+// called with loadMu held and an active load context.
+func importLocked(baseDir, relPath string, sess *loadSession) (*graph.Graph, error) {
+	targetPath, err := resolveImport(baseDir, relPath)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := sess.findPath(targetPath); ok {
+		return nil, fmt.Errorf("import cycle: %s", sess.pathChain(targetPath))
+	}
+	nsName, err := scriptNamespace(targetPath)
+	if err != nil {
+		return nil, err
+	}
+	if idx, ok := sess.findNS(nsName); ok {
+		return nil, fmt.Errorf(
+			"import: active namespace collision: %s is already active (imported from %s)",
+			nsName, sess.frames[idx].path)
+	}
+	return loadFileLocked(targetPath, targetPath, sess, true)
+}
+
+// resolveImport turns (baseDir, relPath) into an absolute, cleaned path.
+func resolveImport(baseDir, relPath string) (string, error) {
+	if strings.TrimSpace(relPath) == "" {
+		return "", fmt.Errorf("import: path is empty")
+	}
+	var p string
+	if filepath.IsAbs(relPath) {
+		p = filepath.Clean(relPath)
+	} else {
+		p = filepath.Clean(filepath.Join(baseDir, relPath))
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs, nil
+	}
+	return p, nil
 }
 
 // validateSyntax parses src with let-go's code reader wrapped in a synthetic
@@ -201,6 +326,9 @@ func withFile(filename string, err error) error {
 // let-go's full core refer and unmapping the dangerous names, which keeps every
 // macro's transitive dependencies resolvable.
 //
+// `import` is deliberately NOT in this list: it is now the public ent.core
+// builtin for composing graphs from other .ent files.
+//
 // Qualified lookups into let-go's global namespace registry (for example
 // (io/slurp ...) or (core/println ...)) remain reachable; hardening against
 // them is explicitly deferred to a later milestone.
@@ -210,7 +338,7 @@ var excludedCoreNames = []string{
 	// Dynamic evaluation and reading.
 	"eval", "load-string", "read", "read-string",
 	// Namespace loading, switching, introspection, and mutation.
-	"ns", "in-ns", "require", "use", "refer", "import",
+	"ns", "in-ns", "require", "use", "refer",
 	"find-ns", "all-ns", "the-ns", "resolve", "ns-resolve",
 	"intern", "create-ns", "remove-ns", "alias", "alter-var-root",
 	"with-redefs", "with-redefs-fn",

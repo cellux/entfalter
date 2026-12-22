@@ -41,3 +41,66 @@
     (when-not (= 1 (count args))
       (throw (ex-info (str "exec: expected 1 argument, got " (count args)) {})))
     (rpc* ctx node "exec" (first args))))
+
+;; ---------------------------------------------------------------------------
+;; Graph composition, cleanup, and remote execution.
+;;
+;; The macros below deliberately invoke the private ent.core Go primitives
+;; through the `var` special form. Syntax-quoting a private var would produce a
+;; qualified symbol (ent.core/with-graph*) that fails Namespace.Lookup when the
+;; macro is expanded inside ent.scripts.<NAME>, because let-go v1.13.0 exempts
+;; only core/* from cross-namespace private lookup. `(var ent.core/with-graph*)`
+;; resolves through LookupIncludingPrivate, and *vm.Var implements vm.Fn.
+
+(defn import [path]
+  (if (string? path)
+    (if (= "" path)
+      (throw (ex-info "import: path is empty" {}))
+      (import-file* path))
+    (throw (ex-info (str "import: argument is " (ent-type-name path)
+                         ", want a non-empty string")
+                    {}))))
+
+(defmacro graph [& body]
+  `((var ent.core/with-graph*) (fn [] ~@body)))
+
+(defmacro with-cleanup [body cleanup]
+  `((var ent.core/with-cleanup*) (graph ~body) (graph ~cleanup)))
+
+(defn run [targets sub-graph]
+  (let [targets (if (node?* targets)
+                  [targets]
+                  (do
+                    (when-not (sequential? targets)
+                      (throw (ex-info (str "run: targets is " (ent-type-name targets)
+                                           ", want an ent.node or a sequential collection of ent.nodes")
+                                      {})))
+                    (let [v (vec targets)]
+                      (when (zero? (count v))
+                        (throw (ex-info "run: targets is empty" {})))
+                      v)))]
+    (loop [i 0]
+      (when (< i (count targets))
+        (let [t (nth targets i)]
+          (when-not (node?* t)
+            (throw (ex-info (str "run: target " i " is " (ent-type-name t)
+                                 ", want an ent.node")
+                            {}))))
+        (recur (inc i))))
+    (when-not (graph?* sub-graph)
+      (throw (ex-info (str "run: sub-graph is " (ent-type-name sub-graph)
+                           ", want an ent.graph")
+                      {})))
+    (add-node* #'run targets sub-graph)))
+
+(defmethod run-node #'with-cleanup [ctx node]
+  (let [args (node-args* node)]
+    (when-not (= 2 (count args))
+      (throw (ex-info (str "with-cleanup: expected 2 arguments, got " (count args)) {})))
+    (run-with-cleanup* ctx (nth args 0) (nth args 1))))
+
+(defmethod run-node #'run [ctx node]
+  (let [args (node-args* node)]
+    (when-not (= 2 (count args))
+      (throw (ex-info (str "run: expected 2 arguments, got " (count args)) {})))
+    (run-targets* ctx node (nth args 0) (nth args 1))))

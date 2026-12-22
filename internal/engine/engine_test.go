@@ -60,18 +60,46 @@ func stringGraph(cmds ...string) *graph.Graph {
 // reportCall records one Reporter invocation.
 type reportCall struct {
 	nodeID int
+	target *protocol.NodeRef
 	resp   protocol.Response
 	raw    string
 }
 
+type resultCall struct {
+	nodeID int
+	target *protocol.NodeRef
+	result any
+}
+
+type reporterState struct {
+	calls   []reportCall
+	results []resultCall
+	err     error
+}
+
+// recordingReporter records Reporter invocations. WithTarget returns a view
+// that shares the same state and records the active target.
 type recordingReporter struct {
-	calls []reportCall
-	err   error
+	state  *reporterState
+	target *protocol.NodeRef
+}
+
+func newRecordingReporter() *recordingReporter {
+	return &recordingReporter{state: &reporterState{}}
 }
 
 func (r *recordingReporter) NodeResponse(node *graph.Node, resp protocol.Response, raw []byte) error {
-	r.calls = append(r.calls, reportCall{nodeID: node.ID, resp: resp, raw: string(raw)})
-	return r.err
+	r.state.calls = append(r.state.calls, reportCall{nodeID: node.ID, target: r.target, resp: resp, raw: string(raw)})
+	return r.state.err
+}
+
+func (r *recordingReporter) NodeResult(node *graph.Node, result any) error {
+	r.state.results = append(r.state.results, resultCall{nodeID: node.ID, target: r.target, result: result})
+	return r.state.err
+}
+
+func (r *recordingReporter) WithTarget(target *protocol.NodeRef) Reporter {
+	return &recordingReporter{state: r.state, target: target}
 }
 
 func TestExecuteReportsRawJSONL(t *testing.T) {
@@ -123,18 +151,18 @@ func TestExecuteReporterObservesNodesInOrder(t *testing.T) {
 	secondLine := jsonl(`{"request_id":2,"node":{"id":2},"result":{"stdout":"","stderr":"","status":0}}`)
 	s := &fakeSession{lines: []string{ack(), firstLine, secondLine}}
 
-	reporter := &recordingReporter{}
+	reporter := newRecordingReporter()
 	if err := Execute(s, g, reporter); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if len(reporter.calls) != 2 {
-		t.Fatalf("Reporter called %d times, want 2 (bootstrap must not be reported)", len(reporter.calls))
+	if len(reporter.state.calls) != 2 {
+		t.Fatalf("Reporter called %d times, want 2 (bootstrap must not be reported)", len(reporter.state.calls))
 	}
-	for i, call := range reporter.calls {
+	for i, call := range reporter.state.calls {
 		if call.nodeID != i+1 {
 			t.Errorf("call %d node id = %d, want %d", i, call.nodeID, i+1)
 		}
-		if call.resp.RequestID != i+1 || call.resp.Result == nil || call.resp.Result.Status != 0 {
+		if call.resp.RequestID != i+1 || call.resp.Result == nil {
 			t.Errorf("call %d response = %+v", i, call.resp)
 		}
 		if call.raw != []string{firstLine, secondLine}[i] {
@@ -152,7 +180,9 @@ func TestExecuteReporterErrorAborts(t *testing.T) {
 		jsonl(`{"request_id":2,"node":{"id":2},"result":{"stdout":"","stderr":"","status":0}}`),
 	}}
 
-	err := Execute(s, g, &recordingReporter{err: boom})
+	reporter := newRecordingReporter()
+	reporter.state.err = boom
+	err := Execute(s, g, reporter)
 	if !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want it to wrap the reporter error", err)
 	}
@@ -171,16 +201,16 @@ func TestExecuteReportsFailingNodeBeforeErrNodeFailed(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := &fakeSession{lines: []string{ack(), line}}
-			reporter := &recordingReporter{}
+			reporter := newRecordingReporter()
 			err := Execute(s, stringGraph("a"), reporter)
 			if !errors.Is(err, ErrNodeFailed) {
 				t.Fatalf("err = %v, want ErrNodeFailed", err)
 			}
-			if len(reporter.calls) != 1 {
-				t.Fatalf("Reporter called %d times, want 1 before failing", len(reporter.calls))
+			if len(reporter.state.calls) != 1 {
+				t.Fatalf("Reporter called %d times, want 1 before failing", len(reporter.state.calls))
 			}
-			if reporter.calls[0].raw != line {
-				t.Fatalf("reported raw = %q, want the failing line", reporter.calls[0].raw)
+			if reporter.state.calls[0].raw != line {
+				t.Fatalf("reported raw = %q, want the failing line", reporter.state.calls[0].raw)
 			}
 		})
 	}
@@ -218,8 +248,9 @@ func TestExecuteEncodingErrorStopsBeforeSend(t *testing.T) {
 	if err == nil || errors.Is(err, ErrNodeFailed) {
 		t.Fatalf("err = %v, want an encoding error", err)
 	}
-	if len(s.sent) != 1 {
-		t.Fatalf("sent %d requests, want only the bootstrap (encoding failed before Send)", len(s.sent))
+	// The encoding error must fail before even opening/bootstrapping the session.
+	if len(s.sent) != 0 {
+		t.Fatalf("sent %d requests, want 0 (encoding failed before session open)", len(s.sent))
 	}
 }
 
@@ -241,26 +272,27 @@ func TestExecuteNilReporterFallsBack(t *testing.T) {
 
 func TestExecuteEmptyGraph(t *testing.T) {
 	s := &fakeSession{lines: []string{ack()}}
-	reporter := &recordingReporter{}
+	reporter := newRecordingReporter()
 	if err := Execute(s, graph.New(), reporter); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if len(reporter.calls) != 0 {
-		t.Fatalf("Reporter called %d times for an empty graph, want 0", len(reporter.calls))
+	if len(reporter.state.calls) != 0 {
+		t.Fatalf("Reporter called %d times for an empty graph, want 0", len(reporter.state.calls))
 	}
-	if len(s.sent) != 1 {
-		t.Fatalf("sent %d requests, want only the bootstrap", len(s.sent))
+	// Lazy sessions: an empty graph never opens or bootstraps the session.
+	if len(s.sent) != 0 {
+		t.Fatalf("sent %d requests, want 0 (empty graph must not bootstrap)", len(s.sent))
 	}
 }
 
 func TestExecuteRejectsMalformedResponse(t *testing.T) {
 	s := &fakeSession{lines: []string{ack(), "not json\n"}}
-	reporter := &recordingReporter{}
+	reporter := newRecordingReporter()
 	err := Execute(s, stringGraph("a"), reporter)
 	if err == nil || errors.Is(err, ErrNodeFailed) {
 		t.Fatalf("err = %v, want a protocol error", err)
 	}
-	if len(reporter.calls) != 0 {
+	if len(reporter.state.calls) != 0 {
 		t.Fatalf("Reporter called for a malformed response")
 	}
 }
@@ -270,12 +302,12 @@ func TestExecuteRejectsMismatchedRequestID(t *testing.T) {
 		ack(),
 		jsonl(`{"request_id":99,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
 	}}
-	reporter := &recordingReporter{}
+	reporter := newRecordingReporter()
 	err := Execute(s, stringGraph("a"), reporter)
 	if err == nil || errors.Is(err, ErrNodeFailed) {
 		t.Fatalf("err = %v, want a correlation error", err)
 	}
-	if len(reporter.calls) != 0 {
+	if len(reporter.state.calls) != 0 {
 		t.Fatalf("Reporter called for a mismatched response")
 	}
 }
@@ -284,12 +316,12 @@ func TestExecuteBootstrapError(t *testing.T) {
 	s := &fakeSession{lines: []string{
 		jsonl(`{"request_id":0,"error":{"type":"SyntaxError","message":"bad syntax","traceback":"Traceback..."}}`),
 	}}
-	reporter := &recordingReporter{}
+	reporter := newRecordingReporter()
 	err := Execute(s, stringGraph("a"), reporter)
 	if err == nil || !strings.Contains(err.Error(), "SyntaxError") {
 		t.Fatalf("err = %v, want a bootstrap SyntaxError", err)
 	}
-	if len(reporter.calls) != 0 {
+	if len(reporter.state.calls) != 0 {
 		t.Fatalf("Reporter called for a bootstrap error")
 	}
 	if len(s.sent) != 1 {
@@ -299,7 +331,7 @@ func TestExecuteBootstrapError(t *testing.T) {
 
 func TestExecuteRejectsUnexpectedBootstrapRequestID(t *testing.T) {
 	s := &fakeSession{lines: []string{jsonl(`{"request_id":7}`)}}
-	if err := Execute(s, stringGraph("a"), &recordingReporter{}); err == nil {
+	if err := Execute(s, stringGraph("a"), newRecordingReporter()); err == nil {
 		t.Fatal("expected a bootstrap correlation error")
 	}
 }
@@ -309,7 +341,7 @@ func TestExecuteUnregisteredOpSendsNoNodeRequest(t *testing.T) {
 	g := graph.New()
 	g.Add(op, vm.String("x"))
 	s := &fakeSession{lines: []string{ack()}}
-	reporter := &recordingReporter{}
+	reporter := newRecordingReporter()
 
 	err := Execute(s, g, reporter)
 	if err == nil || errors.Is(err, ErrNodeFailed) {
@@ -318,10 +350,10 @@ func TestExecuteUnregisteredOpSendsNoNodeRequest(t *testing.T) {
 	if !strings.Contains(err.Error(), "run-node") {
 		t.Fatalf("err = %v, want it to mention run-node", err)
 	}
-	if len(s.sent) != 1 {
-		t.Fatalf("sent %d requests, want only the bootstrap", len(s.sent))
+	if len(s.sent) != 0 {
+		t.Fatalf("sent %d requests, want 0 (dispatch failed before bootstrap)", len(s.sent))
 	}
-	if len(reporter.calls) != 0 {
+	if len(reporter.state.calls) != 0 {
 		t.Fatalf("Reporter called for an unregistered op")
 	}
 }
@@ -329,30 +361,10 @@ func TestExecuteUnregisteredOpSendsNoNodeRequest(t *testing.T) {
 // TestExecuteCustomGoOp proves the engine is op-agnostic: a Go-defined native
 // registered on ent.core/run-node executes without any engine changes.
 func TestExecuteCustomGoOp(t *testing.T) {
-	op := vm.NewVar(nil, "ent.test", "custom")
-	fn, err := vm.NativeFnType.Wrap(func(args []vm.Value) (vm.Value, error) {
-		ctx, ok := core.UnwrapContext(args[0])
-		if !ok {
-			return vm.NIL, fmt.Errorf("method: no execution context")
-		}
-		node, ok := graph.UnwrapNode(args[1])
-		if !ok {
-			return vm.NIL, fmt.Errorf("method: no node")
-		}
+	op, cleanup := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
 		return ctx.RPC(node, "custom-wire", node.Args)
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := core.RegisterMethod(op, fn.(vm.Fn)); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := core.RemoveMethod(op); err != nil {
-			t.Fatalf("RemoveMethod: %v", err)
-		}
-	}()
-
+	defer cleanup()
 	g := graph.New()
 	g.Add(op, vm.String("x"))
 	line := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"ok","stderr":"","status":0}}`)
@@ -376,7 +388,7 @@ func TestExecuteCustomGoOp(t *testing.T) {
 	failLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":2}}`)
 	failSession := &fakeSession{lines: []string{ack(), failLine}}
 	var failOut bytes.Buffer
-	err = Execute(failSession, g, NewJSONLReporter(&failOut))
+	err := Execute(failSession, g, NewJSONLReporter(&failOut))
 	if !errors.Is(err, ErrNodeFailed) {
 		t.Fatalf("Execute on failing custom Go op = %v, want ErrNodeFailed", err)
 	}
@@ -384,6 +396,38 @@ func TestExecuteCustomGoOp(t *testing.T) {
 		t.Fatalf("failing custom output = %q, want %q", failOut.String(), failLine)
 	}
 }
+
+// nativeOp registers a temporary Go method on ent.core/run-node and returns the
+// operator var plus a cleanup. The method receives the unwrapped ExecContext.
+func nativeOp(t *testing.T, run func(core.ExecContext, *graph.Node) (vm.Value, error)) (*vm.Var, func()) {
+	t.Helper()
+	op := vm.NewVar(nil, "ent.test", fmt.Sprintf("test-op-%d", testOpSeq))
+	testOpSeq++
+	fn, err := vm.NativeFnType.Wrap(func(args []vm.Value) (vm.Value, error) {
+		ctx, ok := core.UnwrapContext(args[0])
+		if !ok {
+			return vm.NIL, fmt.Errorf("method: no execution context")
+		}
+		node, ok := graph.UnwrapNode(args[1])
+		if !ok {
+			return vm.NIL, fmt.Errorf("method: no node")
+		}
+		return run(ctx, node)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := core.RegisterMethod(op, fn.(vm.Fn)); err != nil {
+		t.Fatal(err)
+	}
+	return op, func() {
+		if err := core.RemoveMethod(op); err != nil {
+			t.Fatalf("RemoveMethod: %v", err)
+		}
+	}
+}
+
+var testOpSeq int
 
 func TestExecuteConcurrent(t *testing.T) {
 	const workers = 8
@@ -411,10 +455,54 @@ func factoryFor(s Session) SessionFactory {
 	return func() (Session, error) { return s, nil }
 }
 
-func TestRunClosesSession(t *testing.T) {
-	s := &fakeSession{lines: []string{ack()}}
+// TestRunLazySessionLifecycle verifies that Run opens and bootstraps the
+// session only when a node needs it, and reuses both for later nodes.
+func TestRunLazySessionLifecycle(t *testing.T) {
+	t.Run("empty graph never opens", func(t *testing.T) {
+		opens := 0
+		err := Run(func() (Session, error) {
+			opens++
+			return &fakeSession{lines: []string{ack()}}, nil
+		}, graph.New(), NewJSONLReporter(io.Discard))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if opens != 0 {
+			t.Fatalf("open called %d times for an empty graph, want 0", opens)
+		}
+	})
 
-	if err := Run(factoryFor(s), graph.New(), NewJSONLReporter(io.Discard)); err != nil {
+	t.Run("first rpc opens and bootstraps once", func(t *testing.T) {
+		opens := 0
+		var s *fakeSession
+		line := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+		err := Run(func() (Session, error) {
+			opens++
+			s = &fakeSession{lines: []string{ack(), line}}
+			return s, nil
+		}, stringGraph("a"), NewJSONLReporter(io.Discard))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if opens != 1 {
+			t.Fatalf("open called %d times, want 1", opens)
+		}
+		if len(s.sent) != 2 {
+			t.Fatalf("sent %d requests, want bootstrap + node", len(s.sent))
+		}
+		if !s.closed {
+			t.Fatal("Run did not close the opened session")
+		}
+	})
+}
+
+func TestRunClosesSession(t *testing.T) {
+	s := &fakeSession{lines: []string{
+		ack(),
+		jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
+	}}
+
+	if err := Run(factoryFor(s), stringGraph("a"), NewJSONLReporter(io.Discard)); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if !s.closed {
@@ -423,9 +511,15 @@ func TestRunClosesSession(t *testing.T) {
 }
 
 func TestRunReportsCloseError(t *testing.T) {
-	s := &fakeSession{lines: []string{ack()}, closeErr: errors.New("close boom")}
+	s := &fakeSession{
+		lines: []string{
+			ack(),
+			jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`),
+		},
+		closeErr: errors.New("close boom"),
+	}
 
-	err := Run(factoryFor(s), graph.New(), NewJSONLReporter(io.Discard))
+	err := Run(factoryFor(s), stringGraph("a"), NewJSONLReporter(io.Discard))
 	if err == nil || !strings.Contains(err.Error(), "close boom") {
 		t.Fatalf("err = %v, want the close error", err)
 	}
@@ -451,4 +545,306 @@ func TestRunKeepsExecutionErrorOverCloseError(t *testing.T) {
 	if !s.closed {
 		t.Fatal("session was not closed after a failed run")
 	}
+}
+
+// TestEnsurePythonOpInstallsOnce verifies the operator install path: it uses the
+// internal eval channel, is never forwarded to the Reporter, and is cached per
+// session.
+func TestEnsurePythonOpInstallsOnce(t *testing.T) {
+	var installs int
+	op, cleanup := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		if err := ctx.EnsurePythonOp("qemu_vm", "OPERATORS['qemu_vm'] = lambda x: x"); err != nil {
+			return vm.NIL, err
+		}
+		installs++
+		if err := ctx.EnsurePythonOp("qemu_vm", "ignored second source"); err != nil {
+			return vm.NIL, err
+		}
+		return vm.NIL, nil
+	})
+	defer cleanup()
+
+	g := graph.New()
+	g.Add(op)
+	g.Add(op) // second node must reuse the cached install
+
+	reporter := newRecordingReporter()
+	s := &fakeSession{lines: []string{
+		ack(),
+		jsonl(`{"request_id":1}`), // eval ack for the first install
+	}}
+	if err := Execute(s, g, reporter); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if installs != 2 {
+		t.Fatalf("method ran %d times, want 2", installs)
+	}
+	// bootstrap + one eval install only.
+	if len(s.sent) != 2 {
+		t.Fatalf("sent %d requests, want bootstrap + one eval", len(s.sent))
+	}
+	if got := s.sent[1].Request[0]; got != "eval" {
+		t.Fatalf("install request op = %v, want eval", got)
+	}
+	if s.sent[1].RequestID != 1 {
+		t.Fatalf("install request_id = %d, want 1", s.sent[1].RequestID)
+	}
+	if len(reporter.state.calls) != 0 {
+		t.Fatalf("Reporter saw %d install acks, want 0", len(reporter.state.calls))
+	}
+}
+
+// TestReporterTargetAttribution verifies raw JSONL splicing and result records.
+func TestReporterTargetAttribution(t *testing.T) {
+	target := &protocol.NodeRef{ID: 7, Name: "vm"}
+
+	t.Run("node response spliced", func(t *testing.T) {
+		var buf bytes.Buffer
+		rep := NewJSONLReporter(&buf).WithTarget(target)
+		raw := []byte(`{"request_id":1,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n")
+		if err := rep.NodeResponse(&graph.Node{ID: 2}, protocol.Response{}, raw); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"target":{"id":7,"name":"vm"},"request_id":1,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n"
+		if buf.String() != want {
+			t.Fatalf("output = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("top-level response unchanged", func(t *testing.T) {
+		var buf bytes.Buffer
+		rep := NewJSONLReporter(&buf)
+		raw := []byte(`{"request_id":1,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n")
+		if err := rep.NodeResponse(&graph.Node{ID: 2}, protocol.Response{}, raw); err != nil {
+			t.Fatal(err)
+		}
+		if buf.String() != string(raw) {
+			t.Fatalf("output = %q, want unchanged %q", buf.String(), raw)
+		}
+	})
+
+	t.Run("nested target replaces", func(t *testing.T) {
+		var buf bytes.Buffer
+		inner := &protocol.NodeRef{ID: 9}
+		rep := NewJSONLReporter(&buf).WithTarget(target).WithTarget(inner)
+		raw := []byte(`{"request_id":1,"node":{"id":2},"result":{}}` + "\n")
+		if err := rep.NodeResponse(&graph.Node{ID: 2}, protocol.Response{}, raw); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"target":{"id":9},"request_id":1,"node":{"id":2},"result":{}}` + "\n"
+		if buf.String() != want {
+			t.Fatalf("output = %q, want %q", buf.String(), want)
+		}
+	})
+
+	t.Run("node result records", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := NewJSONLReporter(&buf).WithTarget(target).NodeResult(&graph.Node{ID: 3, Name: "r"}, map[string]any{"status": 0}); err != nil {
+			t.Fatal(err)
+		}
+		got := strings.TrimSpace(buf.String())
+		want := `{"target":{"id":7,"name":"vm"},"node":{"id":3,"name":"r"},"result":{"status":0}}`
+		if got != want {
+			t.Fatalf("result = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("node result without target", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := NewJSONLReporter(&buf).NodeResult(&graph.Node{ID: 3}, map[string]any{"a": "<b>"}); err != nil {
+			t.Fatal(err)
+		}
+		got := strings.TrimSpace(buf.String())
+		want := `{"node":{"id":3},"result":{"a":"<b>"}}`
+		if got != want {
+			t.Fatalf("result = %q, want %q", got, want)
+		}
+	})
+}
+
+// coreVar returns a public ent.core var by name.
+func coreVar(t *testing.T, name string) *vm.Var {
+	t.Helper()
+	v := core.Namespace().LookupLocal(vm.Symbol(name))
+	if v == nil {
+		t.Fatalf("ent.core/%s is not defined", name)
+	}
+	return v
+}
+
+func cleanupGraph(t *testing.T, body, cleanup *graph.Graph) *graph.Graph {
+	t.Helper()
+	g := graph.New()
+	g.Add(coreVar(t, "with-cleanup"), graph.WrapGraph(body), graph.WrapGraph(cleanup))
+	return g
+}
+
+func TestExecuteWithCleanup(t *testing.T) {
+	body := stringGraph("body")
+	cleanup := stringGraph("cleanup")
+
+	newSession := func(bodyLine, cleanupLine string) *fakeSession {
+		return &fakeSession{lines: []string{ack(), bodyLine, cleanupLine}}
+	}
+	okBody := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+	okCleanup := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"","status":0}}`)
+	failBody := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":1}}`)
+
+	t.Run("success", func(t *testing.T) {
+		s := newSession(okBody, okCleanup)
+		var out bytes.Buffer
+		if err := Execute(s, cleanupGraph(t, body, cleanup), NewJSONLReporter(&out)); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if got := strings.Count(out.String(), "\n"); got != 2 {
+			t.Fatalf("reported %d lines, want body + cleanup", got)
+		}
+	})
+
+	t.Run("body failure still runs cleanup", func(t *testing.T) {
+		s := newSession(failBody, okCleanup)
+		var out bytes.Buffer
+		err := Execute(s, cleanupGraph(t, body, cleanup), NewJSONLReporter(&out))
+		if !errors.Is(err, ErrNodeFailed) {
+			t.Fatalf("err = %v, want ErrNodeFailed", err)
+		}
+		if got := strings.Count(out.String(), "\n"); got != 2 {
+			t.Fatalf("reported %d lines, want body + cleanup", got)
+		}
+	})
+
+	t.Run("dual ErrNodeFailed returns body failure", func(t *testing.T) {
+		failCleanup := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":3}}`)
+		s := newSession(failBody, failCleanup)
+		err := Execute(s, cleanupGraph(t, body, cleanup), NewJSONLReporter(io.Discard))
+		if !errors.Is(err, ErrNodeFailed) {
+			t.Fatalf("err = %v, want ErrNodeFailed", err)
+		}
+	})
+
+	t.Run("body failure with non-node cleanup failure", func(t *testing.T) {
+		boom := errors.New("cleanup exploded")
+		op, unregister := nativeOp(t, func(core.ExecContext, *graph.Node) (vm.Value, error) {
+			return vm.NIL, boom
+		})
+		defer unregister()
+		badCleanup := graph.New()
+		badCleanup.Add(op)
+
+		s := newSession(failBody, "") // cleanup never reaches the wire
+		err := Execute(s, cleanupGraph(t, body, badCleanup), NewJSONLReporter(io.Discard))
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if errors.Is(err, ErrNodeFailed) {
+			t.Fatalf("err = %v, must NOT be ErrNodeFailed (it must not hide the cleanup failure)", err)
+		}
+		if !strings.Contains(err.Error(), "cleanup failed after node failure") {
+			t.Fatalf("err = %v, want the cleanup-after-failure message", err)
+		}
+	})
+}
+
+func TestExecuteRunTargets(t *testing.T) {
+	regOp, unregister := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		ctx.RegisterTarget(node, core.Target{Host: "127.0.0.1", Port: 2222, User: "ent", IdentityFile: "/k"})
+		return vm.NIL, nil
+	})
+	defer unregister()
+
+	sub := stringGraph("date")
+	innerLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"now\n","stderr":"","status":0}}`)
+
+	buildGraph := func(t *testing.T, targetNodes ...*graph.Node) *graph.Graph {
+		t.Helper()
+		g := graph.New()
+		refs := make([]vm.Value, 0, len(targetNodes))
+		for _, n := range targetNodes {
+			refs = append(refs, graph.WrapNode(n))
+		}
+		g.Add(coreVar(t, "run"), vm.NewArrayVector(refs), graph.WrapGraph(sub))
+		return g
+	}
+
+	t.Run("single target", func(t *testing.T) {
+		var targetSession *fakeSession
+		var openedTarget core.Target
+		orig := openTargetSession
+		openTargetSession = func(tg core.Target) (Session, error) {
+			openedTarget = tg
+			targetSession = &fakeSession{lines: []string{ack(), innerLine}}
+			return targetSession, nil
+		}
+		defer func() { openTargetSession = orig }()
+
+		g := graph.New()
+		regNode := g.Add(regOp)
+		g.Add(coreVar(t, "run"), vm.NewArrayVector([]vm.Value{graph.WrapNode(regNode)}), graph.WrapGraph(sub))
+
+		main := &fakeSession{}
+		var out bytes.Buffer
+		if err := Execute(main, g, NewJSONLReporter(&out)); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if openedTarget.Host != "127.0.0.1" || openedTarget.Port != 2222 || openedTarget.User != "ent" {
+			t.Fatalf("opened target = %+v", openedTarget)
+		}
+		if targetSession == nil {
+			t.Fatal("target session was never opened")
+		}
+		if !targetSession.closed {
+			t.Fatal("target session was not closed")
+		}
+		// The inner response is attributed to the target node (id 1).
+		attributed := `{"target":{"id":1},"request_id":1,"node":{"id":1},"result":{"stdout":"now\n","stderr":"","status":0}}`
+		if !strings.Contains(out.String(), attributed) {
+			t.Fatalf("output = %q, want it to contain %q", out.String(), attributed)
+		}
+		// The run completion record is controller-side (no target attribution).
+		if !strings.Contains(out.String(), `"result":{"status":0,"targets":[{"id":1}]}`) {
+			t.Fatalf("output = %q, want a run completion record", out.String())
+		}
+		// The controller session must never be opened: no RPC happens on it.
+		if len(main.sent) != 0 {
+			t.Fatalf("controller sent %d requests, want 0", len(main.sent))
+		}
+	})
+
+	t.Run("multiple targets sequential", func(t *testing.T) {
+		var sessions []*fakeSession
+		orig := openTargetSession
+		openTargetSession = func(core.Target) (Session, error) {
+			s := &fakeSession{lines: []string{ack(), innerLine}}
+			sessions = append(sessions, s)
+			return s, nil
+		}
+		defer func() { openTargetSession = orig }()
+
+		g := graph.New()
+		regA := g.Add(regOp)
+		regB := g.Add(regOp)
+		g.Add(coreVar(t, "run"), vm.NewArrayVector([]vm.Value{graph.WrapNode(regA), graph.WrapNode(regB)}), graph.WrapGraph(sub))
+
+		var out bytes.Buffer
+		if err := Execute(&fakeSession{}, g, NewJSONLReporter(&out)); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(sessions) != 2 {
+			t.Fatalf("opened %d target sessions, want 2", len(sessions))
+		}
+		for i, s := range sessions {
+			if !s.closed {
+				t.Fatalf("target session %d was not closed", i)
+			}
+		}
+	})
+
+	t.Run("unregistered target errors", func(t *testing.T) {
+		unreg := &graph.Node{ID: 42}
+		g := buildGraph(t, unreg)
+		err := Execute(&fakeSession{}, g, NewJSONLReporter(io.Discard))
+		if err == nil || !strings.Contains(err.Error(), "not registered") {
+			t.Fatalf("err = %v, want an unregistered-target error", err)
+		}
+	})
 }

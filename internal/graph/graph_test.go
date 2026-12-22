@@ -126,6 +126,75 @@ func TestWrapNodeValueSemantics(t *testing.T) {
 	}
 }
 
+func TestWrapGraphNilIsNIL(t *testing.T) {
+	if got := WrapGraph(nil); got != vm.NIL {
+		t.Fatalf("WrapGraph(nil) = %#v, want vm.NIL", got)
+	}
+}
+
+func TestWrapUnwrapGraphIdentity(t *testing.T) {
+	g := New()
+	g.Add(execVar(), vm.String("date"))
+
+	v := WrapGraph(g)
+	got, ok := UnwrapGraph(v)
+	if !ok {
+		t.Fatal("UnwrapGraph rejected a wrapped graph")
+	}
+	if got != g {
+		t.Fatalf("UnwrapGraph = %p, want %p", got, g)
+	}
+}
+
+func TestWrapGraphValueSemantics(t *testing.T) {
+	g := New()
+	g.Add(execVar(), vm.String("a"))
+	g.Add(execVar(), vm.String("b"))
+
+	v := WrapGraph(g)
+	if got, want := v.String(), "<ent.graph 2>"; got != want {
+		t.Errorf("String() = %q, want %q", got, want)
+	}
+	if got, want := v.Type().Name(), "ent.graph"; got != want {
+		t.Errorf("Type().Name() = %q, want %q", got, want)
+	}
+	if v.Unbox() != v {
+		t.Errorf("Unbox() = %#v, want the wrapper itself", v.Unbox())
+	}
+	if !v.(interface{ Equals(vm.Value) bool }).Equals(WrapGraph(g)) {
+		t.Errorf("Equals on the same graph = false, want true")
+	}
+	if v.(interface{ Equals(vm.Value) bool }).Equals(WrapGraph(New())) {
+		t.Errorf("Equals on a distinct graph = true, want false")
+	}
+	if v == vm.NIL || !vm.IsTruthy(v) {
+		t.Errorf("wrapped graph is not truthy")
+	}
+	if _, err := v.Type().Box(nil); err == nil {
+		t.Errorf("ent.graph Box succeeded, want an error")
+	}
+}
+
+func TestUnwrapGraphRejections(t *testing.T) {
+	cases := map[string]vm.Value{
+		"go nil":     nil,
+		"nil value":  vm.NIL,
+		"string":     vm.String("<ent.graph 1>"),
+		"wrong type": vm.MakeInt(1),
+	}
+	for name, v := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got, ok := UnwrapGraph(v); ok || got != nil {
+				t.Fatalf("UnwrapGraph(%#v) = (%v, true), want (nil, false)", v, got)
+			}
+		})
+	}
+
+	if got, ok := UnwrapGraph(&graphValue{graph: nil}); ok || got != nil {
+		t.Fatalf("UnwrapGraph(nil-graph wrapper) = (%v, true), want (nil, false)", got)
+	}
+}
+
 func TestUnwrapNodeRejections(t *testing.T) {
 	cases := map[string]vm.Value{
 		"go nil":     nil,

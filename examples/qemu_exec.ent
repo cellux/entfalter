@@ -1,0 +1,21 @@
+;; Boots a KVM-accelerated Debian 13 cloud image on this machine, runs the
+;; unmodified examples/exec.ent against it over SSH, and always tears the VM
+;; down afterwards—even if provisioning fails.
+;;
+;; Run it with: ./ent examples/qemu_exec.ent
+;;
+;; The image and VM state are cached under the repository's .cache/ directory
+;; (relative to this file, which is examples/, hence ../.cache). The first run
+;; downloads the cloud image once; later runs reuse it.
+;;
+;; The VM is managed by the general, persistent, idempotent qemu-vm node, so a
+;; second (qemu-vm cfg) call on a still-running VM is a no-op.
+
+(let [cfg {:name "test-exec"
+           :image "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
+           :cache-dir "../.cache/images"
+           :state-dir "../.cache/vms"}]
+  (with-cleanup
+    (let [vm (qemu-vm cfg)]
+      (run vm (import "exec.ent")))
+    (qemu-vm (assoc cfg :state :absent))))

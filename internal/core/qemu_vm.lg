@@ -1,0 +1,93 @@
+;; Self-contained `qemu-vm` node type, compiled into `ent.core` right after
+;; core.lg. Everything specific to QEMU lives in this file and its companion
+;; qemu_vm.py: no qemu-vm-specific code exists in internal/engine,
+;; internal/protocol, internal/graph, internal/load, or internal/python.
+;;
+;; The node is a general, persistent, idempotent VM manager: a config map is
+;; normalised and validated here, the Python operator performs the actual work
+;; over the JSONL `eval` channel, and a `"running"` result registers an SSH
+;; target so `(run vm ...)` can execute an unmodified .ent file against it.
+
+(def ^:private qemu-vm-keys
+  #{:name :state :image :memory :cpus :user :boot-timeout :cache-dir :state-dir})
+
+(def ^:private qemu-vm-states
+  #{:running :stopped :absent})
+
+(defn- qemu-vm-fail [msg]
+  (throw (ex-info (str "qemu-vm: " msg) {})))
+
+(defn- qemu-vm-ensure [ok msg]
+  (when-not ok
+    (qemu-vm-fail msg)))
+
+(defn- qemu-vm-check-name [name]
+  (when-not (and (string? name) (re-matches #"^[A-Za-z0-9][A-Za-z0-9_-]*$" name))
+    (qemu-vm-fail (str ":name is " (ent-type-name name)
+                       ", want a string matching ^[A-Za-z0-9][A-Za-z0-9_-]*$")))
+  name)
+
+(defn- qemu-vm-check-user [user]
+  (when-not (and (string? user) (re-matches #"^[a-z_][a-z0-9_-]*$" user))
+    (qemu-vm-fail (str ":user is " (ent-type-name user)
+                       ", want a string matching ^[a-z_][a-z0-9_-]*$")))
+  user)
+
+(defn- qemu-vm-check-positive-int [key v]
+  (when-not (and (integer? v) (pos? v))
+    (qemu-vm-fail (str key " is " (ent-type-name v) ", want a positive integer")))
+  v)
+
+(defn- qemu-vm-check-non-empty-string [key v]
+  (when-not (and (string? v) (not= "" v))
+    (qemu-vm-fail (str key " is " (ent-type-name v) ", want a non-empty string")))
+  v)
+
+(defn qemu-vm [cfg]
+  (when-not (and (map? cfg) (not (record? cfg)))
+    (qemu-vm-fail (str "config is " (ent-type-name cfg) ", want a map")))
+  (doseq [k (keys cfg)]
+    (when-not (contains? qemu-vm-keys k)
+      (qemu-vm-fail (str "unknown key " (pr-str k)))))
+  (let [state (get cfg :state :running)]
+    (qemu-vm-ensure (contains? qemu-vm-states state)
+                    (str ":state is " (ent-type-name state)
+                         ", want one of :running, :stopped, :absent"))
+    (let [name (qemu-vm-check-name (get cfg :name nil))
+          image (if (contains? cfg :image)
+                  (qemu-vm-check-non-empty-string ":image" (get cfg :image nil))
+                  nil)]
+      (qemu-vm-ensure (or (not= state :running) (some? image))
+                      ":image is required when :state is :running")
+      (let [memory (qemu-vm-check-non-empty-string ":memory" (get cfg :memory "1024M"))
+            cpus (qemu-vm-check-positive-int ":cpus" (get cfg :cpus 2))
+            user (qemu-vm-check-user (get cfg :user "ent"))
+            boot-timeout (qemu-vm-check-positive-int ":boot-timeout" (get cfg :boot-timeout 120))
+            cache-dir (if (contains? cfg :cache-dir)
+                        (qemu-vm-check-non-empty-string ":cache-dir" (get cfg :cache-dir))
+                        nil)
+            state-dir (if (contains? cfg :state-dir)
+                        (qemu-vm-check-non-empty-string ":state-dir" (get cfg :state-dir))
+                        nil)
+            base-dir (active-base-dir*)]
+        (add-node* #'qemu-vm
+                   {"name" name
+                    "state" (subs (str state) 1)
+                    "image" image
+                    "memory" memory
+                    "cpus" cpus
+                    "user" user
+                    "boot_timeout" boot-timeout
+                    "cache_dir" cache-dir
+                    "state_dir" state-dir
+                    "base_dir" base-dir})))))
+
+(defmethod run-node #'qemu-vm [ctx node]
+  (let [args (node-args* node)]
+    (when-not (= 1 (count args))
+      (throw (ex-info (str "qemu-vm: expected 1 argument, got " (count args)) {})))
+    (ensure-python-op* ctx "qemu_vm" qemu-vm-py*)
+    (let [res (rpc* ctx node "qemu_vm" (first args))]
+      (when (= "running" (get res "state"))
+        (register-target* ctx node res))
+      res)))

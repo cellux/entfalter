@@ -143,8 +143,11 @@ func TestStartRoundTripAndInheritedEnvironment(t *testing.T) {
 	if resp.Error != nil {
 		t.Fatalf("node error = %+v", resp.Error)
 	}
-	if resp.Result == nil || resp.Result.Status != 0 || resp.Result.Stdout != "inherited" {
+	if resp.Result == nil || resp.Result["stdout"] != "inherited" {
 		t.Fatalf("node result = %+v", resp.Result)
+	}
+	if status, ok := protocol.ResponseStatus(resp); !ok || status != 0 {
+		t.Fatalf("node status = (%d, %v), want (0, true)", status, ok)
 	}
 
 	if err := r.Close(); err != nil {

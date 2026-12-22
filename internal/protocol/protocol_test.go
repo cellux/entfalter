@@ -138,11 +138,15 @@ func TestNodeRequestRejections(t *testing.T) {
 	record := vm.NewRecord(recordType, vm.NewPersistentMap([]vm.Value{vm.Keyword("x"), vm.MakeInt(1)}))
 
 	opaque := graph.WrapNode(graph.New().Add(execVar(), vm.String("x")))
+	graphFixture := graph.New()
+	graphFixture.Add(execVar(), vm.String("x"))
+	opaqueGraph := graph.WrapGraph(graphFixture)
 	cases := []struct {
 		name string
 		arg  vm.Value
 	}{
 		{"opaque ent.node", opaque},
+		{"opaque ent.graph", opaqueGraph},
 		{"NaN float", vm.Float(math.NaN())},
 		{"Inf float", vm.Float(math.Inf(1))},
 		{"NaN float32", vm.Float32(math.NaN())},
@@ -241,8 +245,103 @@ func TestUnmarshalSuccessResponse(t *testing.T) {
 	if resp.Error != nil {
 		t.Errorf("Error = %+v, want nil", resp.Error)
 	}
-	if resp.Result == nil || resp.Result.Stdout != "20261205\n" || resp.Result.Status != 0 {
+	if resp.Result == nil || resp.Result["stdout"] != "20261205\n" {
 		t.Errorf("Result = %+v", resp.Result)
+	}
+	if status, ok := ResponseStatus(resp); !ok || status != 0 {
+		t.Errorf("ResponseStatus = (%d, %v), want (0, true)", status, ok)
+	}
+}
+
+func TestUnmarshalGenericResults(t *testing.T) {
+	for name, raw := range map[string]string{
+		"exec":    `{"request_id":1,"result":{"stdout":"x","stderr":"","status":0}}`,
+		"qemu_vm": `{"request_id":2,"node":{"id":1},"result":{"name":"vm1","state":"running","changed":false,"port":2222}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var resp Response
+			if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Result == nil {
+				t.Fatal("Result = nil")
+			}
+		})
+	}
+}
+
+func TestResponseStatus(t *testing.T) {
+	cases := []struct {
+		name   string
+		result map[string]any
+		want   int
+		ok     bool
+	}{
+		{"absent", map[string]any{"stdout": "x"}, 0, false},
+		{"zero", map[string]any{"status": float64(0)}, 0, true},
+		{"nonzero", map[string]any{"status": float64(7)}, 7, true},
+		{"json number", map[string]any{"status": json.Number("3")}, 3, true},
+		{"fractional", map[string]any{"status": 1.5}, 0, false},
+		{"string", map[string]any{"status": "x"}, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ResponseStatus(Response{Result: tc.result})
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("ResponseStatus = (%d, %v), want (%d, %v)", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestDecodeValue(t *testing.T) {
+	decoded, err := DecodeValue(map[string]any{
+		"s":   "x",
+		"i":   float64(42),
+		"f":   3.5,
+		"b":   true,
+		"n":   nil,
+		"vec": []any{float64(1), "two"},
+		"sub": map[string]any{"k": "v"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, ok := decoded.(*vm.PersistentMap)
+	if !ok {
+		t.Fatalf("DecodeValue = %T, want *vm.PersistentMap", decoded)
+	}
+	if got := m.ValueAt(vm.String("s")); got != vm.Value(vm.String("x")) {
+		t.Errorf("s = %v", got)
+	}
+	if got := m.ValueAt(vm.String("i")); got != vm.Value(vm.MakeInt(42)) {
+		t.Errorf("i = %v (%T)", got, got)
+	}
+	if got := m.ValueAt(vm.String("f")); got != vm.Value(vm.Float(3.5)) {
+		t.Errorf("f = %v", got)
+	}
+	if got := m.ValueAt(vm.String("b")); got != vm.TRUE {
+		t.Errorf("b = %v", got)
+	}
+	if got := m.ValueAt(vm.String("n")); got != vm.NIL {
+		t.Errorf("n = %v", got)
+	}
+	vec, ok := m.ValueAt(vm.String("vec")).(vm.ArrayVector)
+	if !ok {
+		t.Fatalf("vec = %T, want vm.ArrayVector", m.ValueAt(vm.String("vec")))
+	}
+	if len(vec) != 2 || vec[0] != vm.Value(vm.MakeInt(1)) || vec[1] != vm.Value(vm.String("two")) {
+		t.Errorf("vec = %v", vec)
+	}
+}
+
+func TestEvalRequest(t *testing.T) {
+	req := EvalRequest(5, "OPERATORS['x'] = lambda: 1")
+	if req.RequestID != 5 || req.Node != nil {
+		t.Fatalf("request = %+v", req)
+	}
+	if len(req.Request) != 2 || req.Request[0] != "eval" || req.Request[1] != "OPERATORS['x'] = lambda: 1" {
+		t.Fatalf("request form = %#v", req.Request)
 	}
 }
 

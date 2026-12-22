@@ -73,12 +73,17 @@ func TestPythonServerRoundTrip(t *testing.T) {
 		return r
 	}
 
+	stdoutOf := func(r protocol.Response) string {
+		s, _ := r.Result["stdout"].(string)
+		return s
+	}
+
 	t.Run("string command", func(t *testing.T) {
 		r := execNode(1, vm.String("printf shell"))
 		if r.Error != nil {
 			t.Fatalf("error = %+v", r.Error)
 		}
-		if r.Result == nil || r.Result.Status != 0 || !strings.Contains(r.Result.Stdout, "shell") {
+		if status, ok := protocol.ResponseStatus(r); !ok || status != 0 || !strings.Contains(stdoutOf(r), "shell") {
 			t.Fatalf("result = %+v", r.Result)
 		}
 	})
@@ -88,7 +93,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 		if r.Error != nil {
 			t.Fatalf("error = %+v", r.Error)
 		}
-		if r.Result == nil || r.Result.Status != 0 || !strings.Contains(r.Result.Stdout, "list") {
+		if status, ok := protocol.ResponseStatus(r); !ok || status != 0 || !strings.Contains(stdoutOf(r), "list") {
 			t.Fatalf("result = %+v", r.Result)
 		}
 	})
@@ -98,7 +103,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 		if r.Error != nil {
 			t.Fatalf("error = %+v", r.Error)
 		}
-		if r.Result == nil || r.Result.Status != 7 {
+		if status, ok := protocol.ResponseStatus(r); !ok || status != 7 {
 			t.Fatalf("result = %+v", r.Result)
 		}
 	})

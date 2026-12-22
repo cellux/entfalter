@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -23,13 +24,69 @@ type Runner struct {
 	stderr *lockedBuffer
 }
 
+// SSHOptions controls how StartWithOptions invokes the system ssh executable.
+// The zero value reproduces plain `ssh <host> <command>` behavior. Options are
+// only emitted when their corresponding field is set, so callers keep full
+// control of the ssh command line; production (run ...) always sets
+// InsecureIgnoreHostKey, IdentitiesOnly, BatchMode, and ConnectTimeout.
+type SSHOptions struct {
+	Host                  string
+	Port                  int
+	User                  string
+	IdentityFile          string
+	IgnoreConfig          bool
+	InsecureIgnoreHostKey bool
+	IdentitiesOnly        bool
+	BatchMode             bool
+	ConnectTimeout        int
+}
+
 // Start launches `ssh <host> python3 -c <stub>` and returns a connected Runner.
 // The user's normal ssh configuration, keys, agent, and host-key checking are
 // inherited because the system ssh executable is used directly, without an
 // intermediate local shell.
 func Start(host, stub string) (*Runner, error) {
-	cmd := exec.Command("ssh", host, remoteCommand(stub))
+	return startCommand(exec.Command("ssh", host, remoteCommand(stub)))
+}
 
+// StartWithOptions builds the ssh command line from opts, without a local
+// shell, and returns a connected Runner.
+func StartWithOptions(opts SSHOptions, stub string) (*Runner, error) {
+	return startCommand(exec.Command("ssh", sshArgs(opts, stub)...))
+}
+
+// sshArgs builds the argv for one ssh invocation.
+func sshArgs(opts SSHOptions, stub string) []string {
+	var args []string
+	if opts.IgnoreConfig {
+		args = append(args, "-F", "/dev/null")
+	}
+	if opts.Port > 0 {
+		args = append(args, "-p", strconv.Itoa(opts.Port))
+	}
+	if opts.User != "" {
+		args = append(args, "-l", opts.User)
+	}
+	if opts.IdentityFile != "" {
+		args = append(args, "-i", opts.IdentityFile)
+	}
+	if opts.InsecureIgnoreHostKey {
+		args = append(args, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null")
+	}
+	if opts.IdentitiesOnly {
+		args = append(args, "-o", "IdentitiesOnly=yes")
+	}
+	if opts.BatchMode {
+		args = append(args, "-o", "BatchMode=yes")
+	}
+	if opts.ConnectTimeout > 0 {
+		args = append(args, "-o", "ConnectTimeout="+strconv.Itoa(opts.ConnectTimeout))
+	}
+	args = append(args, "--", opts.Host, remoteCommand(stub))
+	return args
+}
+
+func startCommand(cmd *exec.Cmd) (*Runner, error) {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("ssh stdin: %w", err)

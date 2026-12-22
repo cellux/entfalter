@@ -3,8 +3,10 @@
 package protocol
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/nooga/let-go/pkg/vm"
@@ -33,13 +35,6 @@ type Request struct {
 	Request   []any    `json:"request"`
 }
 
-// Result is a successful node result.
-type Result struct {
-	Stdout string `json:"stdout"`
-	Stderr string `json:"stderr"`
-	Status int    `json:"status"`
-}
-
 // Error is a server-side operator or bootstrap error.
 type Error struct {
 	Type      string `json:"type"`
@@ -57,11 +52,47 @@ func (e *Error) Error() string {
 }
 
 // Response is one JSONL response received from the Python server.
+//
+// Result is deliberately generic JSON: any operator (exec, qemu_vm, future
+// read/write/fact operators) can return a structured object over the same
+// wire protocol. Use ResponseStatus to inspect an integer "status" field and
+// DecodeValue to convert the object into native let-go values.
 type Response struct {
-	RequestID int      `json:"request_id"`
-	Node      *NodeRef `json:"node,omitempty"`
-	Result    *Result  `json:"result,omitempty"`
-	Error     *Error   `json:"error,omitempty"`
+	RequestID int            `json:"request_id"`
+	Node      *NodeRef       `json:"node,omitempty"`
+	Result    map[string]any `json:"result,omitempty"`
+	Error     *Error         `json:"error,omitempty"`
+}
+
+// ResponseStatus returns the integer "status" field of a response result and
+// whether one was present. JSON numbers decode as float64 (or json.Number
+// when a decoder uses UseNumber); non-integer, non-numeric, or absent values
+// report (0, false). Operators that omit "status" are considered successful as
+// long as they return no top-level error.
+func ResponseStatus(resp Response) (int, bool) {
+	raw, ok := resp.Result["status"]
+	if !ok {
+		return 0, false
+	}
+	switch n := raw.(type) {
+	case float64:
+		if n != math.Trunc(n) || n < math.MinInt64 || n > math.MaxInt64 {
+			return 0, false
+		}
+		return int(n), true
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return int(i), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	default:
+		return 0, false
+	}
 }
 
 // NodeRequest builds the JSONL request for a node. The caller supplies the
@@ -231,11 +262,80 @@ func typeName(v vm.Value) string {
 	return t.Name()
 }
 
+// EvalRequest builds an eval request carrying Python source. It is used for
+// both the bootstrap program and per-session operator installation; it carries
+// no node field because it is not attributed to any graph node.
+func EvalRequest(requestID int, source string) Request {
+	return Request{
+		RequestID: requestID,
+		Request:   []any{"eval", source},
+	}
+}
+
 // BootstrapRequest builds the initial eval request carrying the Python
 // bootstrap source. It always uses BootstrapRequestID.
 func BootstrapRequest(source string) Request {
-	return Request{
-		RequestID: BootstrapRequestID,
-		Request:   []any{"eval", source},
+	return EvalRequest(BootstrapRequestID, source)
+}
+
+// DecodeValue converts a JSON-decoded value (as produced by encoding/json with
+// default settings) into a native let-go value. Whole numbers within int64
+// range become vm.Int, fractional numbers become vm.Float, arrays become
+// vectors, and objects become persistent maps with string keys. Nil becomes
+// vm.NIL.
+func DecodeValue(v any) (vm.Value, error) {
+	switch x := v.(type) {
+	case nil:
+		return vm.NIL, nil
+	case bool:
+		if x {
+			return vm.TRUE, nil
+		}
+		return vm.FALSE, nil
+	case float64:
+		if x == math.Trunc(x) && x >= math.MinInt64 && x <= math.MaxInt64 {
+			return vm.MakeInt64(int64(x)), nil
+		}
+		return vm.Float(x), nil
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return vm.MakeInt64(i), nil
+		}
+		f, err := x.Float64()
+		if err != nil {
+			return vm.NIL, fmt.Errorf("decoding number %q: %w", x, err)
+		}
+		return vm.Float(f), nil
+	case string:
+		return vm.String(x), nil
+	case []any:
+		items := make([]vm.Value, 0, len(x))
+		for _, item := range x {
+			decoded, err := DecodeValue(item)
+			if err != nil {
+				return vm.NIL, err
+			}
+			items = append(items, decoded)
+		}
+		return vm.NewArrayVector(items), nil
+	case map[string]any:
+		kvs := make([]vm.Value, 0, len(x)*2)
+		// Sort keys so the resulting persistent map iteration order is
+		// deterministic for a given JSON object.
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			decoded, err := DecodeValue(x[k])
+			if err != nil {
+				return vm.NIL, err
+			}
+			kvs = append(kvs, vm.String(k), decoded)
+		}
+		return vm.NewPersistentMap(kvs), nil
+	default:
+		return vm.NIL, fmt.Errorf("cannot decode JSON value of type %T", v)
 	}
 }

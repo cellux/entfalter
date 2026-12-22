@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -328,7 +329,12 @@ func TestNamingMultipleNamesError(t *testing.T) {
 }
 
 func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
-	for _, name := range []string{"add-node*", "node-op*", "node-args*", "rpc*", "run-node"} {
+	for _, name := range []string{
+		"add-node*", "node-op*", "node-args*", "rpc*", "run-node",
+		"active-base-dir*", "with-graph*", "import-file*", "with-cleanup*",
+		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
+		"graph?*", "node?*", "qemu-vm-py*",
+	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Source("test.ent", fmt.Sprintf("(%s)", name))
 			if err == nil {
@@ -472,7 +478,6 @@ func TestHermeticExcludedUnqualifiedForms(t *testing.T) {
 		`(require 'foo)`,
 		`(use 'foo)`,
 		`(refer 'foo)`,
-		`(import 'foo)`,
 		`(find-ns 'foo)`,
 		`(all-ns)`,
 		`(the-ns 'core)`,
@@ -664,4 +669,189 @@ func TestExampleFile(t *testing.T) {
 		{name: "", shell: true, argv: []string{"date"}},
 		{name: "date2", shell: false, argv: []string{"date", "+%Y%m%d-%H%M%S"}},
 	})
+}
+
+// --- Graph composition: (graph ...), (with-cleanup ...), (import ...) ---
+
+func TestGraphMacroCapturesNodes(t *testing.T) {
+	g := mustLoad(t, `(with-cleanup (graph (exec "a") (exec "b")) (exec "c"))`)
+	if g.Len() != 1 {
+		t.Fatalf("outer graph has %d nodes, want 1", g.Len())
+	}
+	n := g.Nodes()[0]
+	if n.Op.VarName() != "with-cleanup" {
+		t.Fatalf("outer op = %s, want with-cleanup", n.Op.VarName())
+	}
+	if len(n.Args) != 2 {
+		t.Fatalf("with-cleanup args = %d, want 2", len(n.Args))
+	}
+	body, ok := graph.UnwrapGraph(n.Args[0])
+	if !ok {
+		t.Fatalf("body arg = %T, want ent.graph", n.Args[0])
+	}
+	if body.Len() != 2 {
+		t.Fatalf("body graph has %d nodes, want 2", body.Len())
+	}
+	cleanup, ok := graph.UnwrapGraph(n.Args[1])
+	if !ok || cleanup.Len() != 1 {
+		t.Fatalf("cleanup graph = %v (ok=%v), want 1 node", cleanup, ok)
+	}
+}
+
+func TestWithCleanupSingleNodeBodyAndCleanup(t *testing.T) {
+	g := mustLoad(t, `(with-cleanup (exec "a") (exec "b"))`)
+	n := g.Nodes()[0]
+	if n.Name != "" {
+		t.Fatalf("with-cleanup node name = %q, want empty", n.Name)
+	}
+	if body, ok := graph.UnwrapGraph(n.Args[0]); !ok || body.Len() != 1 {
+		t.Fatalf("body = %v (ok=%v)", body, ok)
+	}
+	if cl, ok := graph.UnwrapGraph(n.Args[1]); !ok || cl.Len() != 1 {
+		t.Fatalf("cleanup = %v (ok=%v)", cl, ok)
+	}
+}
+
+func TestRunValidation(t *testing.T) {
+	// A single node is normalized to a one-element target vector.
+	g := mustLoad(t, `(def t (exec "target")) (run t (graph (exec "x")))`)
+	if g.Len() != 2 {
+		t.Fatalf("graph has %d nodes, want 2", g.Len())
+	}
+	runNode := g.Nodes()[1]
+	if runNode.Op.VarName() != "run" {
+		t.Fatalf("second op = %s, want run", runNode.Op.VarName())
+	}
+	targets, ok := runNode.Args[0].(vm.ArrayVector)
+	if !ok || len(targets) != 1 {
+		t.Fatalf("targets = %#v, want a one-element vector", runNode.Args[0])
+	}
+	if _, ok := graph.UnwrapNode(targets[0]); !ok {
+		t.Fatalf("target element = %T, want ent.node", targets[0])
+	}
+	if _, ok := graph.UnwrapGraph(runNode.Args[1]); !ok {
+		t.Fatalf("sub-graph = %T, want ent.graph", runNode.Args[1])
+	}
+
+	// A vector of nodes is accepted.
+	if _, err := Source("test.ent", `(def a (exec "a")) (def b (exec "b")) (run [a b] (graph (exec "x")))`); err != nil {
+		t.Fatalf("vector targets: %v", err)
+	}
+	if _, err := Source("test.ent", `(def a (exec "a")) (run (list a) (graph (exec "x")))`); err != nil {
+		t.Fatalf("list targets: %v", err)
+	}
+
+	for name, src := range map[string]string{
+		"empty vector":       `(run [] (graph (exec "x")))`,
+		"empty list":         `(run '() (graph (exec "x")))`,
+		"non-node element":   `(run ["x"] (graph (exec "x")))`,
+		"map targets":        `(run {:a 1} (graph (exec "x")))`,
+		"set targets":        `(run #{"x"} (graph (exec "x")))`,
+		"non-graph subgraph": `(def a (exec "a")) (run a "x")`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Source("test.ent", src); err == nil {
+				t.Fatalf("Source(%q) succeeded, want an error", src)
+			}
+		})
+	}
+}
+
+func TestImportLoadsRelativeFile(t *testing.T) {
+	dir := t.TempDir()
+	writeEnt(t, dir, "lib.ent", `(def lib-node (exec "lib"))`)
+	writeEnt(t, dir, "main.ent", `(with-cleanup (graph (import "lib.ent")) (exec "cleanup"))`)
+
+	g, err := File(filepath.Join(dir, "main.ent"))
+	if err != nil {
+		t.Fatalf("File: %v", err)
+	}
+	if g.Len() != 1 {
+		t.Fatalf("outer graph has %d nodes, want 1", g.Len())
+	}
+	body, ok := graph.UnwrapGraph(g.Nodes()[0].Args[0])
+	if !ok {
+		t.Fatal("body is not an ent.graph")
+	}
+	if body.Len() != 1 || body.Nodes()[0].Name != "lib-node" {
+		t.Fatalf("imported graph nodes = %v", body.Nodes())
+	}
+}
+
+func TestImportNested(t *testing.T) {
+	dir := t.TempDir()
+	writeEnt(t, dir, "c.ent", `(exec "c")`)
+	writeEnt(t, dir, "b.ent", `(with-cleanup (graph (import "c.ent")) (exec "bc"))`)
+	writeEnt(t, dir, "a.ent", `(with-cleanup (graph (import "b.ent")) (exec "ac"))`)
+
+	if _, err := File(filepath.Join(dir, "a.ent")); err != nil {
+		t.Fatalf("nested import: %v", err)
+	}
+}
+
+func TestImportDirectCycle(t *testing.T) {
+	dir := t.TempDir()
+	writeEnt(t, dir, "a.ent", `(with-cleanup (graph (import "b.ent")) (exec "ac"))`)
+	writeEnt(t, dir, "b.ent", `(with-cleanup (graph (import "a.ent")) (exec "bc"))`)
+
+	_, err := File(filepath.Join(dir, "a.ent"))
+	if err == nil {
+		t.Fatal("expected a cycle error")
+	}
+	if !strings.Contains(err.Error(), "import cycle") {
+		t.Fatalf("err = %v, want it to mention an import cycle", err)
+	}
+}
+
+func TestImportIndirectCycle(t *testing.T) {
+	dir := t.TempDir()
+	writeEnt(t, dir, "a.ent", `(with-cleanup (graph (import "b.ent")) (exec "a"))`)
+	writeEnt(t, dir, "b.ent", `(with-cleanup (graph (import "c.ent")) (exec "b"))`)
+	writeEnt(t, dir, "c.ent", `(with-cleanup (graph (import "a.ent")) (exec "c"))`)
+
+	if _, err := File(filepath.Join(dir, "a.ent")); err == nil || !strings.Contains(err.Error(), "import cycle") {
+		t.Fatalf("err = %v, want an import cycle", err)
+	}
+}
+
+func TestImportActiveNamespaceCollision(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeEnt(t, filepath.Join(dir, "a"), "foo.ent", `(with-cleanup (graph (import "../b/foo.ent")) (exec "a"))`)
+	writeEnt(t, filepath.Join(dir, "b"), "foo.ent", `(exec "b")`)
+
+	_, err := File(filepath.Join(dir, "a", "foo.ent"))
+	if err == nil {
+		t.Fatal("expected an active-namespace collision error")
+	}
+	if !strings.Contains(err.Error(), "namespace collision") {
+		t.Fatalf("err = %v, want a namespace collision error", err)
+	}
+}
+
+func TestImportPathValidation(t *testing.T) {
+	for name, src := range map[string]string{
+		"empty string": `(import "")`,
+		"non-string":   `(import 1)`,
+		"missing file": `(import "does-not-exist.ent")`,
+		"invalid name": `(import "no/../bad name.ent")`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Source("test.ent", src); err == nil {
+				t.Fatalf("Source(%q) succeeded, want an error", src)
+			}
+		})
+	}
+}
+
+func writeEnt(t *testing.T, dir, name, src string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
