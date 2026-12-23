@@ -40,10 +40,36 @@ func isDeferredValue(v vm.Value) bool {
 // driver node.
 func TestSuiteVar() *vm.Var { return coreVar("test-suite-op") }
 
+// ParallelVar returns #'ent.core/parallel, the operator var of the parallel
+// composition node. It is exported so integration tests outside this package
+// can build parallel graphs directly.
+func ParallelVar() *vm.Var { return coreVar("parallel") }
+
 // IsTestSuiteNode reports whether node is the suite driver.
 func IsTestSuiteNode(node *graph.Node) bool {
 	op := TestSuiteVar()
 	return op != nil && node != nil && node.Op == op
+}
+
+// structuralOpNames lists the core operator names that coordinate child work
+// rather than performing leaf work. Structural nodes never consume a leaf
+// execution permit and never appear in the live leaf-node UI.
+var structuralOpNames = []string{"graph", "file-node", "parallel", "run", "with-cleanup", "test-suite-op"}
+
+// IsStructuralNode reports whether node coordinates child graph execution. It
+// returns true for graph composition, file composition, parallel execution,
+// remote run, with-cleanup, and the test-suite driver. Every other node is a
+// leaf that may be reported as an active UI entry and may consume a permit.
+func IsStructuralNode(node *graph.Node) bool {
+	if node == nil || node.Op == nil {
+		return false
+	}
+	for _, name := range structuralOpNames {
+		if op := coreVar(name); op != nil && node.Op == op {
+			return true
+		}
+	}
+	return false
 }
 
 // componentValue collapses a component graph to a single node when it holds

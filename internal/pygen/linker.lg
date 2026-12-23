@@ -23,6 +23,31 @@
                       {:keyword kw})))
     v))
 
+;; A namespaced symbol such as report/start or ent.report/start is also a
+;; dependency reference, provided it resolves to a pygen var. The origin var's
+;; namespace alias table is consulted first, then the global registry; an
+;; unqualified symbol (a local/parameter) is never a dependency.
+(defn- dependency-symbol? [x]
+  (and (symbol? x)
+       (some? (namespace x))))
+
+(defn- pygen-var? [v]
+  (and (var? v)
+       (let [value (var-get v)]
+         (and (map? value)
+              (contains? #{:function :value} (:pygen/kind value))))))
+
+(defn- resolve-dependency-symbol [origin sym]
+  (let [v (resolve-sym-var* origin sym)]
+    (when (pygen-var? v) v)))
+
+(defn- resolve-dependency-ref [origin ref]
+  (if (symbol? ref)
+    (or (resolve-dependency-symbol origin ref)
+        (throw (ex-info "unable to resolve dependency symbol to a var"
+                        {:symbol ref})))
+    (resolve-dependency-var origin ref)))
+
 (defn- py-node-from-var [v]
   (let [value (var-get v)
         kind (:pygen/kind value)]
@@ -34,10 +59,15 @@
                       {:var v :value value :kind kind})))
     value))
 
-(defn- collect-dependency-keywords [form]
+(defn- dependency-ref? [origin x]
+  (or (dependency-keyword? x)
+      (and (dependency-symbol? x)
+           (some? (resolve-dependency-symbol origin x)))))
+
+(defn- collect-dependency-refs [origin form]
   (letfn [(walk [x [seen ordered]]
             (cond
-              (dependency-keyword? x)
+              (dependency-ref? origin x)
               (if (contains? seen x)
                 [seen ordered]
                 [(conj seen x) (conj ordered x)])
@@ -75,8 +105,8 @@
                 :value [(:expr node)]
                 (throw (ex-info "unsupported py node kind"
                                 {:node node :kind kind})))]
-    (mapv #(resolve-dependency-var origin %)
-          (mapcat collect-dependency-keywords forms))))
+    (mapv #(resolve-dependency-ref origin %)
+          (mapcat #(collect-dependency-refs origin %) forms))))
 
 (defn- parse-from-import-spec [module aliases node]
   (when-not (symbol? module)
@@ -158,6 +188,12 @@
   (cond
     (dependency-keyword? form)
     (dependency-symbol origin form)
+
+    (dependency-symbol? form)
+    (if-let [v (resolve-dependency-symbol origin form)]
+      (do (py-node-from-var v)
+          (emitted-symbol v))
+      form)
 
     (seq? form)
     (map #(rewrite-dependency-references origin %) form)
@@ -243,6 +279,6 @@
                     {:forms forms})))
   (link-roots (fn [emit-var! out]
                 (doseq [form forms]
-                  (doseq [kw (collect-dependency-keywords form)]
-                    (emit-var! (resolve-dependency-var nil kw)))
+                  (doseq [ref (collect-dependency-refs nil form)]
+                    (emit-var! (resolve-dependency-ref nil ref)))
                   (swap! out conj (rewrite-dependency-references nil form))))))

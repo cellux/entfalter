@@ -90,3 +90,53 @@ func TestParseSSHUserAtHost(t *testing.T) {
 		t.Fatalf("config = %+v, want user@example.com in SSH mode", cfg)
 	}
 }
+
+func TestParseOutputDefaults(t *testing.T) {
+	cfg, err := Parse([]string{"exec.ent"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UI != "auto" {
+		t.Errorf("UI = %q, want auto", cfg.UI)
+	}
+	if cfg.LiveLines != DefaultLiveLines || cfg.MaxConcurrency != DefaultMaxConcurrency {
+		t.Fatalf("limits = %d/%d, want %d/%d", cfg.LiveLines, cfg.MaxConcurrency, DefaultLiveLines, DefaultMaxConcurrency)
+	}
+}
+
+func TestParseOutputOptions(t *testing.T) {
+	cfg, err := Parse([]string{"-ui", "raw", "-ui-live-lines", "3", "-max-concurrency", "7", "exec.ent"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UI != "raw" || cfg.LiveLines != 3 || cfg.MaxConcurrency != 7 {
+		t.Fatalf("config = %+v", cfg)
+	}
+}
+
+func TestParseOutputErrors(t *testing.T) {
+	cases := [][]string{
+		{"-ui", "bogus", "exec.ent"},
+		{"-ui-live-lines", "0", "exec.ent"},
+		{"-ui-live-lines", "-1", "exec.ent"},
+		{"-max-concurrency", "0", "exec.ent"},
+		{"-max-concurrency", "-2", "exec.ent"},
+	}
+	for _, args := range cases {
+		if _, err := Parse(args, io.Discard); err == nil {
+			t.Fatalf("expected an error for %v", args)
+		}
+	}
+}
+
+func TestParseHelpMentionsOutputOptions(t *testing.T) {
+	var usage bytes.Buffer
+	if _, err := Parse([]string{"-help"}, &usage); !errors.Is(err, ErrHelp) {
+		t.Fatalf("err = %v, want ErrHelp", err)
+	}
+	for _, want := range []string{"-ui", "-ui-live-lines", "-max-concurrency"} {
+		if !strings.Contains(usage.String(), want) {
+			t.Fatalf("usage does not mention %q:\n%s", want, usage.String())
+		}
+	}
+}

@@ -1,8 +1,6 @@
 package local
 
 import (
-	"bytes"
-	"encoding/json"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -91,6 +89,26 @@ func TestCloseReportsNonzeroExit(t *testing.T) {
 	}
 }
 
+// receiveResponse consumes JSONL lines, skipping intermediate operation events,
+// until the final response arrives.
+func receiveResponse(t *testing.T, r *Runner) protocol.Response {
+	t.Helper()
+	for {
+		line, err := r.Receive()
+		if err != nil {
+			t.Fatalf("receive: %v", err)
+		}
+		decoded, err := protocol.DecodeLine(line)
+		if err != nil {
+			t.Fatalf("DecodeLine: %v", err)
+		}
+		if decoded.Event != nil {
+			continue
+		}
+		return *decoded.Response
+	}
+}
+
 func TestStartRoundTripAndInheritedEnvironment(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not available")
@@ -121,14 +139,7 @@ func TestStartRoundTripAndInheritedEnvironment(t *testing.T) {
 	if err := r.Send(protocol.EvalRequest(1, source)); err != nil {
 		t.Fatal(err)
 	}
-	line, err := r.Receive()
-	if err != nil {
-		t.Fatalf("install receive: %v", err)
-	}
-	var ack protocol.Response
-	if err := json.Unmarshal(bytes.TrimSpace(line), &ack); err != nil {
-		t.Fatalf("install decode: %v", err)
-	}
+	ack := receiveResponse(t, r)
 	if ack.RequestID != 1 || ack.Error != nil || ack.Result != nil {
 		t.Fatalf("install response = %+v", ack)
 	}
@@ -142,14 +153,7 @@ func TestStartRoundTripAndInheritedEnvironment(t *testing.T) {
 	if err := r.Send(req); err != nil {
 		t.Fatal(err)
 	}
-	line, err = r.Receive()
-	if err != nil {
-		t.Fatalf("node receive: %v", err)
-	}
-	var resp protocol.Response
-	if err := json.Unmarshal(bytes.TrimSpace(line), &resp); err != nil {
-		t.Fatalf("node decode: %v", err)
-	}
+	resp := receiveResponse(t, r)
 	if resp.Error != nil {
 		t.Fatalf("node error = %+v", resp.Error)
 	}

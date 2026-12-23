@@ -19,6 +19,9 @@
            :cache-dir "../.cache/images"
            :state-dir "../.cache/vms"}]
   (with-cleanup
-    (let [vm (qemu/vm cfg)]
+    ;; Name both VM nodes: the provision node and the teardown node are
+    ;; separate nodes, and with-cleanup composes body and cleanup in separate
+    ;; subgraphs where anonymous nodes would otherwise both display as node-1.
+    (let [vm (named :vm (qemu/vm cfg))]
       (run vm "exec.ent"))
-    (qemu/vm (assoc cfg :state :absent))))
+    (named :vm-down (qemu/vm (assoc cfg :state :absent)))))

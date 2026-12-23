@@ -17,6 +17,13 @@ import (
 //go:embed qemu.ent
 var qemuSrc string
 
+// report.ent is the builtin `ent.report` reporting module. Unlike the
+// ent.modules.* node-type namespaces it exposes presentation helpers used from
+// py/define bodies, linked into the caller's generated Python.
+//
+//go:embed report.ent
+var reportSrc string
+
 // Source is one embedded builtin module.
 type Source struct {
 	// NS is the fully qualified namespace the source must be compiled into.
@@ -35,6 +42,11 @@ var registry = map[string]Source{
 		NS:   "ent.modules.qemu",
 		File: "internal/modules/qemu.ent",
 		Code: qemuSrc,
+	},
+	"ent.report": {
+		NS:   "ent.report",
+		File: "internal/modules/report.ent",
+		Code: reportSrc,
 	},
 }
 

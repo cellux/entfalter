@@ -124,6 +124,7 @@ func registerLinkerPrimitives(ns *vm.Namespace) error {
 		"var-ns*":          varNS,
 		"var-name*":        varName,
 		"resolve-dep-var*": resolveDepVar,
+		"resolve-sym-var*": resolveSymVar,
 	}
 	for name, fn := range prims {
 		prim, err := vm.NativeFnType.Wrap(fn)
@@ -204,6 +205,54 @@ func resolveDepVar(vs []vm.Value) (vm.Value, error) {
 		if v := ns.LookupLocal(vm.Symbol(depName)); v != nil {
 			return v, nil
 		}
+	}
+	return vm.NIL, nil
+}
+
+// resolveSymVar implements ent.pygen.linker/resolve-sym-var*:
+//
+//	(resolve-sym-var* origin-var sym) -> *vm.Var or nil
+//
+// It resolves a namespaced symbol used as a dependency reference inside a
+// py/define body. The namespace is resolved through origin-var's namespace
+// alias table first (so `report/start` can name an aliased require), then
+// through the global namespace registry (so `ent.report/start` works without
+// an alias). Unqualified symbols are locals/parameters, never dependencies,
+// and return nil; an unresolvable namespace or name also returns nil so the
+// caller can fall back to emitting the symbol unchanged.
+func resolveSymVar(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 2 {
+		return vm.NIL, fmt.Errorf("resolve-sym-var*: expected 2 arguments, got %d", len(vs))
+	}
+	var origin *vm.Var
+	if vs[0] != nil && vs[0] != vm.NIL {
+		v, ok := vs[0].(*vm.Var)
+		if !ok || v == nil {
+			return vm.NIL, fmt.Errorf("resolve-sym-var*: first argument is %T, want a var or nil", vs[0])
+		}
+		origin = v
+	}
+	sym, ok := vs[1].(vm.Symbol)
+	if !ok {
+		return vm.NIL, fmt.Errorf("resolve-sym-var*: second argument is %T, want a symbol", vs[1])
+	}
+	nsName, name, hasNS := sym.NamespacedRaw()
+	if !hasNS {
+		return vm.NIL, nil
+	}
+
+	var target *vm.Namespace
+	if origin != nil && origin.NSRef() != nil {
+		target = origin.NSRef().ResolveAlias(nsName)
+	}
+	if target == nil {
+		target = rt.LookupNS(string(nsName))
+	}
+	if target == nil {
+		return vm.NIL, nil
+	}
+	if v := target.LookupLocal(name); v != nil {
+		return v, nil
 	}
 	return vm.NIL, nil
 }

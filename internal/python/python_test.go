@@ -58,10 +58,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 	if err := enc.Encode(protocol.EvalRequest(1, source)); err != nil {
 		t.Fatal(err)
 	}
-	var resp protocol.Response
-	if err := dec.Decode(&resp); err != nil {
-		t.Fatalf("install decode: %v", err)
-	}
+	resp := decodeResponse(t, dec)
 	if resp.RequestID != 1 || resp.Error != nil || resp.Result != nil {
 		t.Fatalf("install response = %+v", resp)
 	}
@@ -77,11 +74,7 @@ func TestPythonServerRoundTrip(t *testing.T) {
 		if err := enc.Encode(req); err != nil {
 			t.Fatal(err)
 		}
-		var r protocol.Response
-		if err := dec.Decode(&r); err != nil {
-			t.Fatalf("decode response %d: %v", requestID, err)
-		}
-		return r
+		return decodeResponse(t, dec)
 	}
 
 	stdoutOf := func(r protocol.Response) string {

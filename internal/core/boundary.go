@@ -254,5 +254,53 @@ func validateNodeDataBoundary(data *vm.PersistentMap) error {
 	if err := ValidateBoundaryValue(data, "node.data"); err != nil {
 		return err
 	}
-	return ValidateTargetData(data)
+	if err := ValidateTargetData(data); err != nil {
+		return err
+	}
+	return ValidateReportTemplates(data)
+}
+
+// reportTemplateKeys are the fixed optional node-level presentation keys.
+var reportTemplateKeys = []string{"start", "end"}
+
+// ValidateReportTemplates structurally validates the reserved :report-templates
+// node-data key. When present it must be a map whose only keys are the fixed
+// node-level templates :start and :end, each holding a plain string. Operation
+// templates are carried by Python operation events, not node data.
+func ValidateReportTemplates(data *vm.PersistentMap) error {
+	if data == nil {
+		return nil
+	}
+	val := data.ValueAt(vm.Keyword("report-templates"))
+	if val == nil || val == vm.NIL {
+		return nil
+	}
+	m, ok := val.(*vm.PersistentMap)
+	if !ok {
+		return fmt.Errorf(":report-templates is %s, want a map", argType(val))
+	}
+	for s := m.Seq(); s != nil && s != vm.EmptyList; s = s.Next() {
+		entry, ok := s.First().(vm.MapEntry)
+		if !ok {
+			return fmt.Errorf(":report-templates contains a non-entry")
+		}
+		key, ok := entry.Key.(vm.Keyword)
+		if !ok {
+			return fmt.Errorf(":report-templates key %s is not a keyword", argType(entry.Key))
+		}
+		known := false
+		for _, name := range reportTemplateKeys {
+			if key == vm.Keyword(name) {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return fmt.Errorf(":report-templates key %s is not supported (want :start or :end)", key)
+		}
+		if _, ok := entry.Value.(vm.String); !ok {
+			return fmt.Errorf(":report-templates %s is %s, want a string", key, argType(entry.Value))
+		}
+	}
+	return nil
 }

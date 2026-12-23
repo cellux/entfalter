@@ -1,0 +1,40 @@
+;; The builtin reporting module `ent.report`. It exposes `start`, `progress`,
+;; and `end` as pygen `py/define` functions. A .ent file requires this
+;; namespace and links the functions into a `py/define` operator with the
+;; auto-resolved dependency keyword form, for example:
+;;
+;;   (require '[ent.report :as report])
+;;
+;;   (py/define (download-op item)
+;;     (report/start "Downloading {item}" {"item" item})
+;;     (report/progress "Downloading {item} ({current}/{total})"
+;;                      {"item" item "current" current "total" total})
+;;     (report/end "Downloaded {item}" {"item" item})
+;;     (return result))
+;;
+;; The linked call may be written as an alias-qualified symbol
+;; (report/start) or a fully-qualified symbol (ent.report/start); pygen
+;; resolves either to this namespace's function. The alias-qualified ::keyword
+;; spelling (::report/start) is not supported: let-go's reader resolves it
+;; before the same file's (require ...) has run.
+;;
+;; The linked Python functions call the ambient request-local primitives the
+;; stub installs as the synthetic `ent_runtime` module. Ordinary py/define
+;; argument conventions are unchanged: each call supplies its own template and
+;; named values, and the engine remains authoritative for node identity and
+;; lifecycle status.
+;;
+;; This namespace is deliberately not under ent.modules.*: that namespace is
+;; reserved for node types and their associated helpers.
+
+(py/define (start template values)
+  {:imports [[:from ent_runtime report_start]]}
+  (return (report_start template values)))
+
+(py/define (progress template values)
+  {:imports [[:from ent_runtime report_progress]]}
+  (return (report_progress template values)))
+
+(py/define (end template values)
+  {:imports [[:from ent_runtime report_end]]}
+  (return (report_end template values)))

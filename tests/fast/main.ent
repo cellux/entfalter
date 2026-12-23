@@ -3,4 +3,4 @@
 ;; Run with: make test-ent-fast   (or: ./ent tests/fast/main.ent)
 ;;
 ;; Hermetic apart from a local python3 and the ordinary local shell executor.
-(test-suite "exec.ent" "python-node.ent")
+(test-suite "exec.ent" "python-node.ent" "progress.ent")

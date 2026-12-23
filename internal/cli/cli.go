@@ -23,6 +23,22 @@ const (
 	ModeSSH
 )
 
+// DefaultLiveLines and DefaultMaxConcurrency mirror the renderer and engine
+// defaults so the CLI can report them without importing either package.
+const (
+	DefaultLiveLines      = 10
+	DefaultMaxConcurrency = 10
+)
+
+// uiModes is the accepted --ui vocabulary (auto resolves to terminal on a TTY
+// and logging otherwise).
+var uiModes = map[string]bool{
+	"auto":     true,
+	"terminal": true,
+	"log":      true,
+	"raw":      true,
+}
+
 // Config holds parsed command-line options.
 type Config struct {
 	// Mode is the selected executor transport.
@@ -32,6 +48,12 @@ type Config struct {
 	Host string
 	// File is the path to the .ent file to load.
 	File string
+	// UI selects the output mode: auto, terminal, log, or raw.
+	UI string
+	// LiveLines bounds the terminal live region.
+	LiveLines int
+	// MaxConcurrency bounds active leaf executions per target.
+	MaxConcurrency int
 }
 
 // hostValue remembers whether -h was supplied, including an explicitly empty
@@ -60,9 +82,15 @@ func Parse(args []string, usage io.Writer) (*Config, error) {
 		fmt.Fprintln(usage, "Without -h, ent runs the Python server locally over stdin/stdout.")
 		fmt.Fprintln(usage, "With -h, ent runs the Python server on the host over SSH.")
 		fmt.Fprintln(usage, "<host> is passed directly to ssh; user@host and other ssh destinations are accepted.")
+		fmt.Fprintln(usage, "")
+		fmt.Fprintln(usage, "Output: -ui auto|terminal|log|raw (default auto: terminal on a TTY, log otherwise).")
+		fmt.Fprintln(usage, "        -ui-live-lines N (default 10), -max-concurrency N (default 10 per target).")
 	}
 	var host hostValue
 	fs.Var(&host, "h", "target SSH destination, e.g. user@host (omit to run locally)")
+	ui := fs.String("ui", "auto", "output mode: auto, terminal, log, or raw")
+	liveLines := fs.Int("ui-live-lines", DefaultLiveLines, "visible active-node lines in terminal mode")
+	maxConcurrency := fs.Int("max-concurrency", DefaultMaxConcurrency, "maximum active leaf nodes per target")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -75,8 +103,17 @@ func Parse(args []string, usage io.Writer) (*Config, error) {
 	if len(rest) != 1 {
 		return nil, fmt.Errorf("expected exactly one .ent file, got %d", len(rest))
 	}
+	if !uiModes[*ui] {
+		return nil, fmt.Errorf("unknown -ui mode %q (want auto, terminal, log, or raw)", *ui)
+	}
+	if *liveLines <= 0 {
+		return nil, fmt.Errorf("-ui-live-lines must be positive, got %d", *liveLines)
+	}
+	if *maxConcurrency <= 0 {
+		return nil, fmt.Errorf("-max-concurrency must be positive, got %d", *maxConcurrency)
+	}
 
-	cfg := &Config{File: rest[0], Mode: ModeLocal}
+	cfg := &Config{File: rest[0], Mode: ModeLocal, UI: *ui, LiveLines: *liveLines, MaxConcurrency: *maxConcurrency}
 	if host.set {
 		if strings.TrimSpace(host.value) == "" {
 			return nil, errors.New("missing host for -h")

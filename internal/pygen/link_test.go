@@ -139,6 +139,113 @@ func TestTranspileOpExecutesInPython(t *testing.T) {
 	}
 }
 
+func TestLinkNamespacedSymbolAlias(t *testing.T) {
+	lib := compileNS(t, "pygentest.symlib", `
+(py/define (sym-helper x)
+  (return (* x 5)))`)
+	consumer := compileNS(t, "pygentest.symuse", `
+(py/define (sym-main x)
+  (return (symlib/sym-helper x)))`)
+	consumer.Alias(vm.Symbol("symlib"), lib)
+
+	main := consumer.LookupLocal(vm.Symbol("sym-main"))
+	if main == nil {
+		t.Fatal("sym-main not defined")
+	}
+	src, err := TranspileOp(main)
+	if err != nil {
+		t.Fatalf("TranspileOp: %v", err)
+	}
+	if !strings.Contains(src, "def sym_helper__") {
+		t.Errorf("aliased namespaced-symbol dependency was not linked:\n%s", src)
+	}
+}
+
+func TestLinkNamespacedSymbolFullyQualified(t *testing.T) {
+	_ = compileNS(t, "pygentest.fqlib", `
+(py/define (fq-helper x)
+  (return (+ x 1)))`)
+	consumer := compileNS(t, "pygentest.fquse", `
+(py/define (fq-main x)
+  (return (pygentest.fqlib/fq-helper x)))`)
+
+	main := consumer.LookupLocal(vm.Symbol("fq-main"))
+	if main == nil {
+		t.Fatal("fq-main not defined")
+	}
+	src, err := TranspileOp(main)
+	if err != nil {
+		t.Fatalf("TranspileOp: %v", err)
+	}
+	if !strings.Contains(src, "def fq_helper__") {
+		t.Errorf("fully-qualified namespaced-symbol dependency was not linked:\n%s", src)
+	}
+}
+
+func TestUnresolvedNamespacedSymbolTranspiles(t *testing.T) {
+	consumer := compileNS(t, "pygentest.unresolved", `
+(py/define (u-main x)
+  (return (missinglib/thing x)))`)
+	main := consumer.LookupLocal(vm.Symbol("u-main"))
+	if main == nil {
+		t.Fatal("u-main not defined")
+	}
+	if _, err := TranspileOp(main); err != nil {
+		t.Fatalf("an unresolved namespaced symbol must not fail transpilation: %v", err)
+	}
+}
+
+func TestLinkNamespacedSymbolExecutesInPython(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not available")
+	}
+	lib := compileNS(t, "pygentest.symrunlib", `
+(py/define (triple x)
+  (return (* x 3)))`)
+	consumer := compileNS(t, "pygentest.symrunuse", `
+(py/define (symrun-main x)
+  (return (symlib/triple x)))`)
+	consumer.Alias(vm.Symbol("symlib"), lib)
+
+	main := consumer.LookupLocal(vm.Symbol("symrun-main"))
+	if main == nil {
+		t.Fatal("symrun-main not defined")
+	}
+	name, err := OpName(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := TranspileOp(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := "OPERATORS = {}\n" + src + "\nprint(" + name + "(7))\n"
+	out, err := exec.Command("python3", "-c", prog).CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3: %v\n%s\nsource:\n%s", err, out, src)
+	}
+	if got := strings.TrimSpace(string(out)); got != "21" {
+		t.Fatalf("python output = %q, want 21", got)
+	}
+}
+
+func TestNonPygenNamespacedSymbolNotLinked(t *testing.T) {
+	plain := compileNS(t, "pygentest.plainlib", `
+(def plain-value 1)`)
+	consumer := compileNS(t, "pygentest.plainuse", `
+(py/define (plain-main x)
+  (return (plainlib/plain-value x)))`)
+	consumer.Alias(vm.Symbol("plainlib"), plain)
+
+	main := consumer.LookupLocal(vm.Symbol("plain-main"))
+	if main == nil {
+		t.Fatal("plain-main not defined")
+	}
+	if _, err := TranspileOp(main); err != nil {
+		t.Fatalf("a namespaced symbol naming a non-pygen var must not be linked: %v", err)
+	}
+}
+
 func TestDefineMetadataForms(t *testing.T) {
 	ns := compileNS(t, "pygentest.define", `
 (py/define ^:private meta-value 5)

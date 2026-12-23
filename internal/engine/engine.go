@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/nooga/let-go/pkg/vm"
 
@@ -182,16 +183,42 @@ func (r *lockedReporter) WithTarget(target *protocol.NodeRef) Reporter {
 	return &lockedReporter{inner: r.inner.WithTarget(target), mu: r.mu}
 }
 
+// RunOptions configures one engine run. The zero value selects the local
+// execution domain, the default per-domain concurrency limit, and the real
+// controller clock.
+type RunOptions struct {
+	// Domain is the execution domain of the root session (for example an SSH
+	// endpoint identity). Empty selects the shared local domain.
+	Domain string
+	// MaxConcurrency is the number of active leaves allowed per execution
+	// domain. Zero or negative selects DefaultMaxConcurrency.
+	MaxConcurrency int
+	// Target optionally attributes the root execution to a target identity.
+	Target *protocol.NodeRef
+	// Clock overrides the controller clock; nil uses time.Now.
+	Clock func() time.Time
+}
+
 // Run lazily opens a session via open and executes the graph in order. The
 // session is only opened when a node actually performs an RPC or installs an
 // operator. If it was opened, it is always closed; a close failure fails an
 // otherwise successful run but never replaces an earlier execution error.
 func Run(open SessionFactory, g *graph.Graph, reporter Reporter) error {
+	return RunWithOptions(open, g, reporter, RunOptions{})
+}
+
+// RunWithOptions is Run with an explicit execution domain and limits.
+func RunWithOptions(open SessionFactory, g *graph.Graph, reporter Reporter, opts RunOptions) error {
 	ctx := newExecContext(open, nil, reporter)
+	ctx.applyOptions(opts)
 	runErr := ctx.run(g)
+	flushErr := ctx.flush()
 	closeErr := ctx.close()
 	if runErr != nil {
 		return runErr
+	}
+	if flushErr != nil {
+		return flushErr
 	}
 	return closeErr
 }
@@ -200,23 +227,60 @@ func Run(open SessionFactory, g *graph.Graph, reporter Reporter) error {
 // bootstrapped lazily on the first RPC or operator installation and is never
 // closed here; the caller owns it.
 func Execute(s Session, g *graph.Graph, reporter Reporter) error {
+	return ExecuteWithOptions(s, g, reporter, RunOptions{})
+}
+
+// ExecuteWithOptions is Execute with an explicit execution domain.
+func ExecuteWithOptions(s Session, g *graph.Graph, reporter Reporter, opts RunOptions) error {
 	if s == nil {
 		return fmt.Errorf("engine: session is nil")
 	}
 	ctx := newExecContext(nil, s, reporter)
-	return ctx.run(g)
+	ctx.applyOptions(opts)
+	runErr := ctx.run(g)
+	flushErr := ctx.flush()
+	if runErr != nil {
+		return runErr
+	}
+	return flushErr
 }
 
 func newExecContext(open SessionFactory, s Session, reporter Reporter) *execContext {
 	if reporter == nil {
 		reporter = DefaultReporter()
 	}
-	return &execContext{
+	ctx := &execContext{
 		open:      open,
 		session:   s,
 		reporter:  reporter,
 		loadedOps: make(map[string]bool),
 		nodeState: make(map[*graph.Node]*vm.PersistentMap),
+		domain:    "local",
+		limiter:   newDomainLimiter(DefaultMaxConcurrency),
+		eventSeq:  new(int64),
+		emitMu:    new(sync.Mutex),
+		now:       time.Now,
+	}
+	if sink, ok := reporter.(EventSink); ok {
+		ctx.sink = sink
+	}
+	return ctx
+}
+
+// applyOptions installs the root run options, replacing the freshly created
+// defaults where supplied.
+func (c *execContext) applyOptions(opts RunOptions) {
+	if opts.Domain != "" {
+		c.domain = opts.Domain
+	}
+	if opts.MaxConcurrency > 0 {
+		c.limiter = newDomainLimiter(opts.MaxConcurrency)
+	}
+	if opts.Target != nil {
+		c.target = opts.Target
+	}
+	if opts.Clock != nil {
+		c.now = opts.Clock
 	}
 }
 
@@ -243,6 +307,24 @@ type execContext struct {
 	// error. test-suite enables it for its cases (and everything they nest), so
 	// failed checks and intentional nonzero commands stay inspectable.
 	permissive bool
+	// sink receives normalized lifecycle/operation events. It is nil when the
+	// reporter does not implement EventSink, in which case every node keeps the
+	// legacy one-NodeOutcome-per-node behavior.
+	sink EventSink
+	// target attributes this context's execution to a target node, if any.
+	target *protocol.NodeRef
+	// domain is the execution domain used to acquire leaf permits.
+	domain string
+	// limiter bounds concurrently active leaves per domain; shared by every
+	// child context of one run.
+	limiter *domainLimiter
+	// eventSeq assigns run-scoped monotonic event IDs; shared by children.
+	eventSeq *int64
+	// emitMu serializes event ID assignment with sink delivery so the raw
+	// stream's IDs are in emission order even across concurrent branches.
+	emitMu *sync.Mutex
+	// now is the controller clock. Tests replace it with a deterministic clock.
+	now func() time.Time
 }
 
 // run dispatches each node through ent.core/run-node strictly one at a time and
@@ -265,14 +347,36 @@ func (c *execContext) run(g *graph.Graph) error {
 // but only reported under permissive execution. An execution error is reported
 // with a NodeExecutionError envelope. Either way, the outcome is reported once
 // after the handler completes.
+//
+// Leaf nodes acquire a per-domain execution permit before they run and emit
+// node-start/node-end events when the reporter implements EventSink. Structural
+// nodes neither consume a permit nor appear in the lifecycle UI; they still
+// report an ordinary outcome so raw/custom reporters retain it.
 func (c *execContext) execNode(node *graph.Node) error {
+	structural := core.IsStructuralNode(node)
+	if !structural && c.limiter != nil {
+		release := c.limiter.acquire(c.domain)
+		defer release()
+	}
+
+	start := c.now()
+	if c.sink != nil && !structural {
+		c.emit(Event{
+			Type:      protocol.EventNodeStart,
+			Node:      node,
+			Timestamp: start,
+			Message:   c.renderNodeMessage(node, protocol.EventNodeStart, nil),
+		})
+	}
+
 	runErr := core.RunNode(c, node)
 	data, _ := c.LookupNodeData(node)
 	result := nodeResult(data)
+	duration := c.now().Sub(start)
 
 	if runErr != nil {
-		repErr := c.reporter.NodeOutcome(node, NodeOutcome{Status: statusFailed, Error: classifyError(runErr)})
-		if repErr != nil {
+		outcome := NodeOutcome{Status: statusFailed, Error: classifyError(runErr)}
+		if repErr := c.reportOutcome(node, structural, outcome, duration); repErr != nil {
 			return repErr
 		}
 		// Preserve the original error. A promoted domain failure already wraps
@@ -286,10 +390,10 @@ func (c *execContext) execNode(node *graph.Node) error {
 		if c.permissive {
 			// A permissive domain failure is data, not an execution error: keep
 			// the status and result inspectable without an error envelope.
-			return c.reporter.NodeOutcome(node, NodeOutcome{Status: statusFailed, Result: result})
+			return c.reportOutcome(node, structural, NodeOutcome{Status: statusFailed, Result: result}, duration)
 		}
-		repErr := c.reporter.NodeOutcome(node, NodeOutcome{Status: statusFailed, Result: result, Error: nodeErr})
-		if repErr != nil {
+		outcome := NodeOutcome{Status: statusFailed, Result: result, Error: nodeErr}
+		if repErr := c.reportOutcome(node, structural, outcome, duration); repErr != nil {
 			return repErr
 		}
 		if core.IsTestSuiteNode(node) {
@@ -301,18 +405,51 @@ func (c *execContext) execNode(node *graph.Node) error {
 		return fmt.Errorf("%w: %w", ErrNodeFailed, promoted)
 	}
 
-	if repErr := c.reporter.NodeOutcome(node, NodeOutcome{Status: statusOK, Result: result}); repErr != nil {
-		return repErr
+	outcome := NodeOutcome{Status: statusOK, Result: result}
+	return c.reportOutcome(node, structural, outcome, duration)
+}
+
+// reportOutcome delivers one node outcome. When an event sink is present, leaf
+// nodes receive an authoritative node-end event and structural nodes keep the
+// legacy NodeOutcome (raw/custom reporters need their final record). Without a
+// sink every node keeps the legacy NodeOutcome, preserving custom reporters.
+func (c *execContext) reportOutcome(node *graph.Node, structural bool, outcome NodeOutcome, duration time.Duration) error {
+	if c.sink != nil && !structural {
+		extra := map[string]string{"status": outcome.Status}
+		if outcome.Error != nil {
+			extra["error"] = outcome.Error.Message
+		}
+		c.emit(Event{
+			Type:      protocol.EventNodeEnd,
+			Node:      node,
+			Timestamp: c.now(),
+			Status:    outcome.Status,
+			Result:    outcome.Result,
+			Error:     outcome.Error,
+			Duration:  duration,
+			Message:   c.renderNodeMessage(node, protocol.EventNodeEnd, extra),
+		})
+		return nil
 	}
-	return nil
+	return c.reporter.NodeOutcome(node, outcome)
 }
 
 // childContext constructs a sibling execution context sharing this context's
 // open factory and reporter but with fresh per-run state, inheriting this
-// context's read-only target/node-data snapshots and permissive mode.
+// context's read-only node-data snapshot, permissive mode, limiter, event
+// sequence, clock, domain, target attribution, and event sink.
 func (c *execContext) childContext(open SessionFactory, reporter Reporter) *execContext {
 	child := newExecContext(open, nil, reporter)
 	child.permissive = c.permissive
+	child.limiter = c.limiter
+	child.eventSeq = c.eventSeq
+	child.emitMu = c.emitMu
+	child.now = c.now
+	child.domain = c.domain
+	child.target = c.target
+	if c.sink != nil {
+		child.sink = c.sink
+	}
 	return child
 }
 
@@ -427,16 +564,9 @@ func (c *execContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Valu
 	if err := c.session.Send(req); err != nil {
 		return vm.NIL, err
 	}
-	line, err := c.session.Receive()
+	resp, err := c.receiveFor(next, node)
 	if err != nil {
 		return vm.NIL, err
-	}
-	resp, err := decode(line)
-	if err != nil {
-		return vm.NIL, err
-	}
-	if resp.RequestID != next {
-		return vm.NIL, fmt.Errorf("response request_id %d does not match request %d", resp.RequestID, next)
 	}
 	if resp.Error == nil && resp.Result == nil {
 		return vm.NIL, fmt.Errorf("node %d response has neither result nor error", node.ID)
@@ -497,22 +627,68 @@ func (c *execContext) EnsurePythonOp(name, source string) error {
 	if err := c.session.Send(protocol.EvalRequest(id, source)); err != nil {
 		return err
 	}
-	line, err := c.session.Receive()
+	resp, err := c.receiveFor(id, nil)
 	if err != nil {
-		return err
-	}
-	resp, err := decode(line)
-	if err != nil {
-		return err
-	}
-	if resp.RequestID != id {
-		return fmt.Errorf("installing python operator %q: response request_id %d does not match request %d", name, resp.RequestID, id)
+		return fmt.Errorf("installing python operator %q: %w", name, err)
 	}
 	if resp.Error != nil {
 		return fmt.Errorf("installing python operator %q: %s", name, resp.Error)
 	}
 	c.loadedOps[name] = true
 	return nil
+}
+
+// receiveFor consumes JSONL lines until the response matching want arrives.
+// Intermediate operation events are forwarded to the event sink for node; an
+// internal exchange (node nil) drops them. There is only ever one in-flight
+// request per session.
+func (c *execContext) receiveFor(want int, node *graph.Node) (protocol.Response, error) {
+	for {
+		line, err := c.session.Receive()
+		if err != nil {
+			return protocol.Response{}, err
+		}
+		decoded, err := protocol.DecodeLine(line)
+		if err != nil {
+			return protocol.Response{}, err
+		}
+		if decoded.Event != nil {
+			if node != nil && c.sink != nil {
+				c.forwardOperationEvent(node, *decoded.Event)
+			}
+			continue
+		}
+		resp := *decoded.Response
+		if resp.RequestID != want {
+			return protocol.Response{}, fmt.Errorf("response request_id %d does not match request %d", resp.RequestID, want)
+		}
+		return resp, nil
+	}
+}
+
+// emit assigns a run-scoped event ID and delivers ev to the sink, stamping the
+// controller target identity.
+func (c *execContext) emit(ev Event) {
+	if c.sink == nil {
+		return
+	}
+	if c.emitMu != nil {
+		c.emitMu.Lock()
+		defer c.emitMu.Unlock()
+	}
+	ev.Target = c.target
+	if c.eventSeq != nil {
+		ev.ID = atomic.AddInt64(c.eventSeq, 1)
+	}
+	c.sink.Emit(ev)
+}
+
+// flush releases any renderer state held by the sink.
+func (c *execContext) flush() error {
+	if c.sink == nil {
+		return nil
+	}
+	return c.sink.Flush()
 }
 
 // RunSubGraph executes each node of subGraph against this same context,
@@ -636,8 +812,11 @@ func (c *execContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool)
 // stripped from the upward merge; the last target run wins for ordinary fields
 // when the same node runs against several targets.
 func (c *execContext) RunOnTarget(targetNode *graph.Node, target core.Target, subGraph *graph.Graph) error {
-	targetReporter := c.reporter.WithTarget(&protocol.NodeRef{ID: targetNode.ID, Name: targetNode.Name})
+	targetRef := &protocol.NodeRef{ID: targetNode.ID, Name: targetNode.Name}
+	targetReporter := c.reporter.WithTarget(targetRef)
 	child := c.childContext(func() (Session, error) { return openTargetSession(target) }, targetReporter)
+	child.target = targetRef
+	child.domain = targetDomain(target)
 	runErr := child.run(subGraph)
 	closeErr := child.close()
 	mergeChildNodeState(c.nodeState, []*execContext{child})
@@ -748,6 +927,13 @@ type targetSessionFactory func(core.Target) (Session, error)
 
 var openTargetSession targetSessionFactory = defaultOpenTargetSession
 
+// targetDomain derives the execution-domain key of a remote target from its
+// endpoint identity. The identity-file path is deliberately excluded so target
+// nodes that address the same host/port/user share one limiter.
+func targetDomain(target core.Target) string {
+	return fmt.Sprintf("%s:%d:%s", target.Host, target.Port, target.User)
+}
+
 func defaultOpenTargetSession(target core.Target) (Session, error) {
 	return remote.StartWithOptions(remote.SSHOptions{
 		Host:                  target.Host,
@@ -760,16 +946,6 @@ func defaultOpenTargetSession(target core.Target) (Session, error) {
 		BatchMode:             true,
 		ConnectTimeout:        10,
 	}, python.Stub())
-}
-
-// decode parses one raw JSONL line into a Response.
-func decode(line []byte) (protocol.Response, error) {
-	var resp protocol.Response
-	trimmed := strings.TrimRight(string(line), "\n")
-	if err := json.Unmarshal([]byte(trimmed), &resp); err != nil {
-		return protocol.Response{}, fmt.Errorf("malformed response from executor: %w (line: %q)", err, trimmed)
-	}
-	return resp, nil
 }
 
 // compile-time assertions keep the interfaces in sync.

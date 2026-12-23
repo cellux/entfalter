@@ -1,0 +1,45 @@
+;; A user-defined Python operation that emits operation-start/progress/end
+;; events while it runs, plus declarative node-level :report-templates. The
+;; check only asserts the operation's result; the events are exercised through
+;; the renderers and the raw mode integration test.
+
+(require '[ent.report :as report])
+
+(py/define (progress-op x)
+  {:imports [time]}
+  (report/start "Starting {x}" {"x" x})
+  (time.sleep 0.05)
+  (report/progress "Still working on {x}" {"x" x})
+  (time.sleep 0.05)
+  (report/end "Finished {x}" {"x" x})
+  (return {"value" x}))
+
+;; An operation that reports a start but relies on the stub's automatic
+;; operation-end on return. The fully-qualified symbol form is used here to
+;; cover both spellings of the linked dependency.
+(py/define (auto-report-op x)
+  (ent.report/start "Auto {x}" {"x" x})
+  (return {"value" (+ x 1)}))
+
+(defnode progress-node [x]
+  (prepare [node]
+    (assoc node :report-templates
+           {:start "Begin {node}"
+            :end "End {node} [{status}]"}))
+  (run [ctx node]
+    (let [res (py-rpc ctx node #'progress-op x)]
+      (assoc node :result res))))
+
+(defnode auto-node [x]
+  (run [ctx node]
+    (let [res (py-rpc ctx node #'auto-report-op x)]
+      (assoc node :result res))))
+
+(def reported (progress-node 11))
+(def auto (auto-node 41))
+
+(check "reported operation returns its value"
+  (= 11 (node-result reported :value)))
+
+(check "operation relying on the automatic end returns its value"
+  (= 42 (node-result auto :value)))
