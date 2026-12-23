@@ -70,9 +70,20 @@ func bindCallbacks(ec *vm.ExecContext) func() {
 	}
 }
 
-func invokeNode(fn vm.Fn, args []vm.Value) (result vm.Value, err error) {
+// invokeNode runs fn on a fresh child ExecContext seeded from the root, so
+// concurrent parallel branches each get an isolated dynamic-binding stack. For
+// the dynamic extent of the call it binds the private ent.core/*ctx* var to
+// entCtx (the same wrapped context passed as run-node's first argument), then
+// restores the previous binding on return.
+func invokeNode(entCtx vm.Value, fn vm.Fn, args []vm.Value) (result vm.Value, err error) {
 	ec := vm.RootExecContext.Child()
 	defer bindCallbacks(ec)()
+	cv, err := ctxVar()
+	if err != nil {
+		return vm.NIL, err
+	}
+	ec.PushBinding(cv, entCtx)
+	defer ec.PopBinding(cv)
 	return ec.Invoke(fn, args)
 }
 

@@ -15,11 +15,11 @@
           remote (graph (named :remote (exec "printf remote-ok")))
           runner (run vm remote)]
       (check "target run reports exactly one target"
-        (= 1 (count (get (:result (resolve-node ctx runner)) :targets))))
+        (= 1 (count (node-result runner :targets))))
 
       (check "target-attributed exec captures remote stdout"
-        (= "remote-ok" (get (:result (resolve-node ctx remote)) :stdout)))
+        (= "remote-ok" (node-result remote :stdout)))
 
       (check "target-attributed exec succeeded"
-        (= 0 (get (:result (resolve-node ctx remote)) :status))))
+        (= 0 (node-result remote :status))))
     (qemu/vm (assoc cfg :state :absent))))

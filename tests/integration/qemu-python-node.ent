@@ -24,8 +24,8 @@
           remote (graph (named :remote (doubler 21)))
           runner (run vm remote)]
       (check "target run reports exactly one target"
-        (= 1 (count (get (:result (resolve-node ctx runner)) :targets))))
+        (= 1 (count (node-result runner :targets))))
 
       (check "user-defined Python node returns its value on a QEMU target"
-        (= 42 (get (:result (resolve-node ctx remote)) :value))))
+        (= 42 (node-result remote :value))))
     (qemu/vm (assoc cfg :state :absent))))

@@ -14,21 +14,21 @@
         vm2 (qemu/vm cfg)]
 
     (check "a second :running call reuses the running VM"
-      (and (= false (get (:result (resolve-node ctx vm2)) :changed))
-           (= (get (:result (resolve-node ctx vm1)) :port)
-              (get (:result (resolve-node ctx vm2)) :port))))
+      (and (= false (node-result vm2 :changed))
+           (= (node-result vm1 :port)
+              (node-result vm2 :port))))
 
     (with-cleanup
       (let [nonzero (graph (named :nonzero (exec ["sh" "-c" "exit 9"])))
             runner (run vm2 nonzero)]
         (check "target run reports exactly one target"
-          (= 1 (count (get (:result (resolve-node ctx runner)) :targets))))
+          (= 1 (count (node-result runner :targets))))
 
         (check "intentional nonzero command keeps its status"
-          (= 9 (get (:result (resolve-node ctx nonzero)) :status))))
+          (= 9 (node-result nonzero :status))))
 
       (qemu/vm (assoc cfg :state :absent)))
 
     (let [absent (qemu/vm (assoc cfg :state :absent))]
       (check "cleanup removed the VM"
-        (= false (get (:result (resolve-node ctx absent)) :changed))))))
+        (= false (node-result absent :changed))))))

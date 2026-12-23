@@ -1,5 +1,5 @@
 ;; User-defined Python nodes on the local executor, including the ordinary
-;; resolve-node/runtime-data path a downstream node uses.
+;; node-result/runtime-data path a downstream node uses.
 
 (py/define (double-op x)
   (return {"value" (* x 2)}))
@@ -12,14 +12,14 @@
 
 (defnode plus-one [prev]
   (run [ctx node]
-    (let [v (get (:result (resolve-node ctx prev)) :value)]
+    (let [v (node-result prev :value)]
       (assoc node :result {:value (+ v 1)}))))
 
 (def doubled (doubler 21))
 (def incremented (plus-one doubled))
 
 (check "py/define operator returns the doubled value"
-  (= 42 (get (:result (resolve-node ctx doubled)) :value)))
+  (= 42 (node-result doubled :value)))
 
 (check "downstream node reads the producer's runtime data"
-  (= 43 (get (:result (resolve-node ctx incremented)) :value)))
+  (= 43 (node-result incremented :value)))

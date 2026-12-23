@@ -17,9 +17,9 @@
             remote (graph (named :remote-a (exec "printf a-ok")))
             runner (run vm remote)]
         (check "VM A target run reports one target"
-          (= 1 (count (get (:result (resolve-node ctx runner)) :targets))))
+          (= 1 (count (node-result runner :targets))))
         (check "VM A target result"
-          (= "a-ok" (get (:result (resolve-node ctx remote)) :stdout))))
+          (= "a-ok" (node-result remote :stdout))))
       (qemu/vm (assoc cfg-a :state :absent)))
 
     (with-cleanup
@@ -27,7 +27,7 @@
             remote (graph (named :remote-b (exec "printf b-ok")))
             runner (run vm remote)]
         (check "VM B target run reports one target"
-          (= 1 (count (get (:result (resolve-node ctx runner)) :targets))))
+          (= 1 (count (node-result runner :targets))))
         (check "VM B target result"
-          (= "b-ok" (get (:result (resolve-node ctx remote)) :stdout))))
+          (= "b-ok" (node-result remote :stdout))))
       (qemu/vm (assoc cfg-b :state :absent)))))

@@ -5,16 +5,16 @@
 (def failing (exec ["sh" "-c" "exit 7"]))
 
 (check "shell form executes through a shell"
-  (= "shell-ok" (get (:result (resolve-node ctx shell-out)) :stdout)))
+  (= "shell-ok" (node-result shell-out :stdout)))
 
 (check "argv form executes without a shell"
-  (= "argv-ok" (get (:result (resolve-node ctx argv-out)) :stdout)))
+  (= "argv-ok" (node-result argv-out :stdout)))
 
 (check "successful command status is 0"
-  (= 0 (get (:result (resolve-node ctx argv-out)) :status)))
+  (= 0 (node-result argv-out :status)))
 
 (check "nonzero command status is ordinary data"
-  (= 7 (get (:result (resolve-node ctx failing)) :status)))
+  (= 7 (node-result failing :status)))
 
 (check "nonzero command is a domain failure"
-  (= :failed (:status (resolve-node ctx failing))))
+  (= :failed (node-status failing)))

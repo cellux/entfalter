@@ -105,6 +105,7 @@ func registerPrimitives(ns *vm.Namespace) error {
 		"attach-node-run*":    attachNodeRun,
 		"lookup-node-run*":    lookupNodeRun,
 		"has-python-op?*":     hasPythonOpPrim,
+		"node-field*":         nodeField,
 		"resolve-node*":       resolveNode,
 		"name-node*":          nameNode,
 		"run-parallel*":       runParallelPrim,
@@ -362,8 +363,10 @@ func RunNode(ctx ExecContext, node *graph.Node) (err error) {
 	defer vm.RecoverPanic(&err)
 	// Invoke under a per-call child ExecContext so concurrent parallel branches
 	// using (binding [...]) each get an isolated dynamic-binding stack rather
-	// than corrupting the shared process-global one.
-	ret, err := invokeNode(mm, []vm.Value{wrapContext(ctx), in})
+	// than corrupting the shared process-global one. The same invocation binds
+	// the private *ctx* var to this wrapped context for node-status/node-result.
+	entCtx := wrapContext(ctx)
+	ret, err := invokeNode(entCtx, mm, []vm.Value{entCtx, in})
 	if err != nil {
 		if rpcErr, ok := findRPCError(err); ok {
 			return rpcErr
@@ -397,6 +400,21 @@ func recordNodeReturn(ctx ExecContext, node *graph.Node, ret vm.Value) error {
 		return nil
 	}
 	return fmt.Errorf("core: node %d run returned %s, want ent.node or nil", node.ID, argType(ret))
+}
+
+// ctxVarName is the private dynamic var bound to the active execution context
+// for the dynamic extent of each node run.
+const ctxVarName = "*ctx*"
+
+// ctxVar returns ent.core/*ctx*, the private dynamic var that node-status and
+// node-result read through. A missing var is an initialization error: node
+// execution must fail loudly rather than run with no context binding.
+func ctxVar() (*vm.Var, error) {
+	v := coreVar(ctxVarName)
+	if v == nil {
+		return nil, fmt.Errorf("core: %s/%s is not defined", NamespaceName, ctxVarName)
+	}
+	return v, nil
 }
 
 // runNodeMultiFn looks up ent.core/run-node's current root value. The var's root
@@ -656,6 +674,44 @@ func resolveNode(vs []vm.Value) (vm.Value, error) {
 		return graph.WrapNodeWithData(node, data), nil
 	}
 	return graph.WrapNode(node), nil
+}
+
+// nodeField implements ent.core/node-field*: (node-field* helper ctx node key).
+// It is the shared lookup and validation path behind the public node-status and
+// node-result helpers. The active context is validated before the node so an
+// inactive-context error wins when both inputs are invalid, and its errors name
+// the public helper that reached it. It reads the node's effective snapshot
+// with the same precedence as resolve-node (runtime data first, prepared data
+// as fallback) and never mutates the node.
+func nodeField(vs []vm.Value) (vm.Value, error) {
+	if len(vs) != 4 {
+		return vm.NIL, fmt.Errorf("node-field*: expected 4 arguments, got %d", len(vs))
+	}
+	name, ok := vs[0].(vm.String)
+	if !ok || name == "" {
+		return vm.NIL, fmt.Errorf("node-field*: first argument is %s, want a non-empty string", argType(vs[0]))
+	}
+	helper := string(name)
+	ctx, ok := UnwrapContext(vs[1])
+	if !ok {
+		return vm.NIL, fmt.Errorf("%s: requires an active node execution context", helper)
+	}
+	node, ok := graph.UnwrapNode(vs[2])
+	if !ok {
+		return vm.NIL, fmt.Errorf("%s: argument is %s, want an ent.node", helper, argType(vs[2]))
+	}
+	key, ok := vs[3].(vm.Keyword)
+	if !ok {
+		return vm.NIL, fmt.Errorf("node-field*: fourth argument is %s, want a keyword", argType(vs[3]))
+	}
+	data, ok := effectiveNodeData(ctx, node)
+	if !ok || data == nil {
+		return vm.NIL, nil
+	}
+	if val := data.ValueAt(key); val != nil {
+		return val, nil
+	}
+	return vm.NIL, nil
 }
 
 // hasPythonOpPrim implements ent.core/has-python-op?*: (has-python-op?* ctx

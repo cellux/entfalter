@@ -485,6 +485,132 @@ func TestResolveNodeFallsBackToPrepareData(t *testing.T) {
 	}
 }
 
+// TestNodeHelpersReadPredecessor proves a downstream node can call node-status
+// and node-result without a ctx argument and observe a predecessor's runtime
+// snapshot, including a missing field resolving to nil.
+func TestNodeHelpersReadPredecessor(t *testing.T) {
+	ns := evalNS(t, "coretest.node_helpers", `
+(py/define (noop-op x) (return x))
+(defnode producer [x]
+  (run [ctx node] (assoc node :result {:value x})))
+(defnode consumer [ran never]
+  (run [ctx node]
+    (assoc node :result {:value (node-result ran :value)
+                         :status (node-status ran)
+                         :absent (node-status never)})))`)
+	producer := buildNode(t, nsFn(t, ns, "producer"), vm.Int(41))
+	never := buildNode(t, nsFn(t, ns, "producer"), vm.Int(0))
+	consumer := buildNode(t, nsFn(t, ns, "consumer"), graph.WrapNode(producer), graph.WrapNode(never))
+
+	ctx := &fakeContext{}
+	if err := RunNode(ctx, producer); err != nil {
+		t.Fatalf("run producer: %v", err)
+	}
+	if err := RunNode(ctx, consumer); err != nil {
+		t.Fatalf("run consumer: %v", err)
+	}
+
+	data, ok := ctx.LookupNodeData(consumer)
+	if !ok {
+		t.Fatal("consumer did not store a runtime snapshot")
+	}
+	res, ok := data.ValueAt(vm.Keyword("result")).(*vm.PersistentMap)
+	if !ok {
+		t.Fatalf("consumer :result = %v, want a map", data.ValueAt(vm.Keyword("result")))
+	}
+	if got := res.ValueAt(vm.Keyword("value")); got != vm.Int(41) {
+		t.Errorf("node-result :value = %v, want 41", got)
+	}
+	if got := res.ValueAt(vm.Keyword("status")); got != vm.NIL {
+		t.Errorf("node-status of a snapshot without :status = %v, want nil", got)
+	}
+	if got := res.ValueAt(vm.Keyword("absent")); got != vm.NIL {
+		t.Errorf("node-status of a node that never ran = %v, want nil", got)
+	}
+}
+
+// TestNodeHelpersHonorPrepareFallback proves the helpers use the same
+// effective-snapshot semantics as resolve-node: when no runtime snapshot
+// exists, the node's load-time prepare data is the fallback.
+func TestNodeHelpersHonorPrepareFallback(t *testing.T) {
+	ns := evalNS(t, "coretest.node_helpers_prepare", `
+(py/define (noop-op x) (return x))
+(defnode prepared []
+  (prepare [node] (assoc node :status :prepared :result {:value :pre}))
+  (run [ctx node] nil))
+(defnode reader [p]
+  (run [ctx node]
+    (assoc node :result {:status (node-status p)
+                         :value (node-result p :value)})))`)
+	prepared := buildNode(t, nsFn(t, ns, "prepared"))
+	reader := buildNode(t, nsFn(t, ns, "reader"), graph.WrapNode(prepared))
+
+	ctx := &fakeContext{}
+	if err := RunNode(ctx, reader); err != nil {
+		t.Fatalf("run reader: %v", err)
+	}
+	data, ok := ctx.LookupNodeData(reader)
+	if !ok {
+		t.Fatal("reader did not store a runtime snapshot")
+	}
+	res := data.ValueAt(vm.Keyword("result")).(*vm.PersistentMap)
+	if got := res.ValueAt(vm.Keyword("status")); got != vm.Keyword("prepared") {
+		t.Errorf("node-status fallback = %v, want :prepared", got)
+	}
+	if got := res.ValueAt(vm.Keyword("value")); got != vm.Keyword("pre") {
+		t.Errorf("node-result fallback = %v, want :pre", got)
+	}
+}
+
+// TestNodeResultArities covers every node-result arity: the whole :result map,
+// direct-key lookup, vector-path lookup, defaults, missing values, and the rule
+// that only vectors select get-in path semantics.
+func TestNodeResultArities(t *testing.T) {
+	ns := evalNS(t, "coretest.node_result_arities", `
+(defnode producer []
+  (run [ctx node]
+    (assoc node :result {:a {:b {:c 1}} :k :top})))
+(defnode reader [p]
+  (run [ctx node]
+    (assoc node :result
+           {:whole-map? (map? (node-result p))
+            :key (node-result p :k)
+            :path (node-result p [:a :b :c])
+            :key-default (node-result p :absent "dk")
+            :path-default (node-result p [:a :absent] "dp")
+            :key-missing (node-result p :absent)
+            :list-direct (node-result p '(:a :b) "dl")})))`)
+	producer := buildNode(t, nsFn(t, ns, "producer"))
+	reader := buildNode(t, nsFn(t, ns, "reader"), graph.WrapNode(producer))
+
+	ctx := &fakeContext{}
+	if err := RunNode(ctx, producer); err != nil {
+		t.Fatalf("run producer: %v", err)
+	}
+	if err := RunNode(ctx, reader); err != nil {
+		t.Fatalf("run reader: %v", err)
+	}
+	data, ok := ctx.LookupNodeData(reader)
+	if !ok {
+		t.Fatal("reader did not store a runtime snapshot")
+	}
+	res := data.ValueAt(vm.Keyword("result")).(*vm.PersistentMap)
+	want := map[string]vm.Value{
+		"whole-map?":   vm.TRUE,
+		"key":          vm.Keyword("top"),
+		"path":         vm.Int(1),
+		"key-default":  vm.String("dk"),
+		"path-default": vm.String("dp"),
+		"key-missing":  vm.NIL,
+		"list-direct":  vm.String("dl"),
+	}
+	for key, expected := range want {
+		if got := res.ValueAt(vm.Keyword(key)); got != expected {
+			t.Errorf("node-result %s = %v, want %v", key, got, expected)
+		}
+	}
+}
+
 func TestResolveNodePrimValidation(t *testing.T) {
 	ctx := &fakeContext{}
 	node := graph.New().Add(ExecVar(), vm.String("x"))

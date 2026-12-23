@@ -165,8 +165,8 @@ func TestPublicAndPrivateVars(t *testing.T) {
 	pub := Namespace().PublicVars()
 	want := []string{
 		"exec", "graph", "with-cleanup", "run", "defnode", "py-rpc",
-		"resolve-node", "named", "parallel", "check", "check-node", "test-suite",
-		"require",
+		"resolve-node", "node-status", "node-result", "named", "parallel",
+		"check", "check-node", "test-suite", "require",
 	}
 	if len(pub) != len(want) {
 		t.Fatalf("ent.core has %d public vars (%v), want %v", len(pub), keys(pub), want)
@@ -182,9 +182,9 @@ func TestPublicAndPrivateVars(t *testing.T) {
 		"active-base-dir*", "compose-graph*", "compose-parallel*", "compose-test-suite*",
 		"coerce-component*", "coerce-node*", "run-branches*", "run-test-suite*",
 		"with-cleanup*", "ensure-python-op*", "run-targets*", "run-with-cleanup*",
-		"graph?*", "node?*", "run-node", "file-node", "test-suite-op",
+		"graph?*", "node?*", "run-node", "file-node", "test-suite-op", "*ctx*",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
-		"resolve-node*", "name-node*", "run-parallel*", "require*",
+		"node-field*", "resolve-node*", "name-node*", "run-parallel*", "require*",
 	}
 	for _, name := range priv {
 		v := Namespace().LookupLocal(vm.Symbol(name))
@@ -1421,5 +1421,245 @@ func TestResolveNodeReadsParallelNamedChild(t *testing.T) {
 	resolved := resolveNodePrim(t, ctx, child)
 	if got := resolved.(vm.Lookup).ValueAt(vm.Keyword("result")); got != vm.String("ok") {
 		t.Fatalf("resolve-node child :result = %v, want ok", got)
+	}
+}
+
+// nodeHelperFn returns the public ent.core/node-status or node-result function.
+func nodeHelperFn(t *testing.T, name string) vm.Fn {
+	t.Helper()
+	v := Namespace().LookupLocal(vm.Symbol(name))
+	if v == nil {
+		t.Fatalf("ent.core/%s is not defined", name)
+	}
+	fn, ok := v.Root().(vm.Fn)
+	if !ok {
+		t.Fatalf("ent.core/%s root is %T, want vm.Fn", name, v.Root())
+	}
+	return fn
+}
+
+// TestNodeHelpersRequireActiveContext proves both helpers fail explicitly when
+// called outside a node run rather than silently reading prepared data.
+func TestNodeHelpersRequireActiveContext(t *testing.T) {
+	node := graph.New().Add(ExecVar(), vm.String("x"))
+	for _, name := range []string{"node-status", "node-result"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := nodeHelperFn(t, name).Invoke([]vm.Value{graph.WrapNode(node)})
+			if err == nil {
+				t.Fatalf("%s succeeded outside node execution", name)
+			}
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("%s err = %v, want it to name the helper", name, err)
+			}
+			if !strings.Contains(err.Error(), "active node execution context") {
+				t.Errorf("%s err = %v, want it to require an active context", name, err)
+			}
+		})
+	}
+}
+
+// TestNodeHelpersRejectNonNode proves both helpers reject a non-ent.node during
+// an active execution, naming the helper and the received type.
+func TestNodeHelpersRejectNonNode(t *testing.T) {
+	ns := evalNS(t, "coretest.node_helpers_badarg", `
+(py/define (noop-op x) (return x))
+(defnode bad-status [x] (run [ctx node] (assoc node :result (node-status x))))
+(defnode bad-result [x] (run [ctx node] (assoc node :result (node-result x))))`)
+	for _, tc := range []struct{ defname, helper string }{
+		{"bad-status", "node-status"},
+		{"bad-result", "node-result"},
+	} {
+		t.Run(tc.helper, func(t *testing.T) {
+			node := buildNode(t, nsFn(t, ns, tc.defname), vm.Int(42))
+			err := RunNode(&fakeContext{}, node)
+			if err == nil {
+				t.Fatalf("%s accepted a non-node", tc.helper)
+			}
+			for _, want := range []string{tc.helper, "Int", "ent.node"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s err = %v, want it to mention %q", tc.helper, err, want)
+				}
+			}
+		})
+	}
+}
+
+// TestNodeFieldContextValidationWins proves the shared primitive validates the
+// active context before the node, so an inactive call naming a bad node still
+// reports the missing context.
+func TestNodeFieldContextValidationWins(t *testing.T) {
+	fn := primFn(t, "node-field*")
+	_, err := fn.Invoke([]vm.Value{vm.String("node-status"), vm.NIL, vm.Int(42), vm.Keyword("status")})
+	if err == nil {
+		t.Fatal("node-field* succeeded with an inactive context")
+	}
+	if !strings.Contains(err.Error(), "active node execution context") {
+		t.Fatalf("err = %v, want the inactive-context error to win", err)
+	}
+	if strings.Contains(err.Error(), "want an ent.node") {
+		t.Fatalf("err = %v, context must be validated before the node", err)
+	}
+}
+
+// TestRunNodeBindsCtxPerInvocation proves each concurrent RunNode call sees the
+// *ctx* value wrapping its own execution context: both runs are live before
+// either captures it, so a shared binding would hand both the same value.
+func TestRunNodeBindsCtxPerInvocation(t *testing.T) {
+	if err := InitErr(); err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New()
+	nsName := "coretest.ctx-binding"
+	ns := rt.NS(nsName)
+	defer rt.RemoveNS(nsName)
+	ns.Refer(Namespace(), "", true)
+
+	cv, err := ctxVar()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := newRendezvous(2)
+	captured := make(chan ExecContext, 2)
+	prim := vm.NewCtxNativeFn("capture-ctx", func(ec *vm.ExecContext, _ []vm.Value) (vm.Value, error) {
+		r.arrive()
+		ctx, ok := UnwrapContext(ec.Deref(cv))
+		if !ok {
+			return vm.NIL, fmt.Errorf("capture-ctx: *ctx* is not an execution context")
+		}
+		captured <- ctx
+		return vm.NIL, nil
+	})
+	ns.Def("capture-ctx", prim)
+
+	prev := rt.CurrentNS.Deref()
+	rt.CurrentNS.SetRoot(ns)
+	defer rt.CurrentNS.SetRoot(prev)
+
+	src := `
+(defnode reader [x]
+  (run [ctx node]
+    (capture-ctx)
+    nil))
+(reader 1)
+(reader 2)
+`
+	err = WithLoadContext(g, "", nil, func() error {
+		c := compiler.NewCompiler(vm.NewConsts(), ns)
+		c.SetSource(nsName)
+		_, _, cerr := c.CompileMultiple(strings.NewReader(src))
+		return cerr
+	})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	nodes := g.Nodes()
+	if len(nodes) != 2 {
+		t.Fatalf("graph has %d nodes, want 2", len(nodes))
+	}
+
+	ctxs := []*fakeContext{{}, {}}
+	errs := make([]error, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Add(1)
+		go func(i int, n *graph.Node) {
+			defer wg.Done()
+			errs[i] = RunNode(ctxs[i], n)
+		}(i, n)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("node %d: %v", i, e)
+		}
+	}
+
+	seen := make(map[ExecContext]bool, 2)
+	for i := 0; i < len(nodes); i++ {
+		seen[<-captured] = true
+	}
+	for i, fc := range ctxs {
+		if !seen[markingContext{inner: fc}] {
+			t.Errorf("run %d saw a *ctx* that did not wrap its own execution context", i)
+		}
+	}
+}
+
+// TestNodeHelpersNestedExecutionRestoresContext proves a nested RunNode leaves
+// the outer *ctx* binding intact so the outer node can keep using the helpers.
+func TestNodeHelpersNestedExecutionRestoresContext(t *testing.T) {
+	if err := InitErr(); err != nil {
+		t.Fatal(err)
+	}
+	g := graph.New()
+	nsName := "coretest.ctx-nested"
+	ns := rt.NS(nsName)
+	defer rt.RemoveNS(nsName)
+	ns.Refer(Namespace(), "", true)
+
+	prim := vm.NewCtxNativeFn("nested-run", func(ec *vm.ExecContext, args []vm.Value) (vm.Value, error) {
+		if len(args) != 1 {
+			return vm.NIL, fmt.Errorf("nested-run: expected 1 argument, got %d", len(args))
+		}
+		target, ok := graph.UnwrapNode(args[0])
+		if !ok {
+			return vm.NIL, fmt.Errorf("nested-run: argument is %s, want an ent.node", argType(args[0]))
+		}
+		cv, err := ctxVar()
+		if err != nil {
+			return vm.NIL, err
+		}
+		before := ec.Deref(cv)
+		ctx, ok := UnwrapContext(before)
+		if !ok {
+			return vm.NIL, fmt.Errorf("nested-run: *ctx* is not an execution context")
+		}
+		runErr := RunNode(ctx, target)
+		if after := ec.Deref(cv); after != before {
+			return vm.NIL, fmt.Errorf("nested-run: *ctx* was not restored across nested execution")
+		}
+		return vm.NIL, runErr
+	})
+	ns.Def("nested-run", prim)
+
+	prev := rt.CurrentNS.Deref()
+	rt.CurrentNS.SetRoot(ns)
+	defer rt.CurrentNS.SetRoot(prev)
+
+	src := `
+(defnode inner []
+  (run [ctx node] (assoc node :result {:inner true})))
+(defnode outer [inner-node]
+  (run [ctx node]
+    (nested-run inner-node)
+    (assoc node :result {:echo (get (node-result inner-node) :inner)})))
+`
+	err := WithLoadContext(g, "", nil, func() error {
+		c := compiler.NewCompiler(vm.NewConsts(), ns)
+		c.SetSource(nsName)
+		_, _, cerr := c.CompileMultiple(strings.NewReader(src))
+		return cerr
+	})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	inner := buildNode(t, nsFn(t, ns, "inner"))
+	outer := buildNode(t, nsFn(t, ns, "outer"), graph.WrapNode(inner))
+
+	ctx := &fakeContext{}
+	if err := RunNode(ctx, outer); err != nil {
+		t.Fatalf("run outer: %v", err)
+	}
+	data, ok := ctx.LookupNodeData(outer)
+	if !ok {
+		t.Fatal("outer did not store a runtime snapshot")
+	}
+	res := data.ValueAt(vm.Keyword("result")).(*vm.PersistentMap)
+	if got := res.ValueAt(vm.Keyword("echo")); got != vm.TRUE {
+		t.Fatalf("outer :echo = %v, want true (nested execution lost the outer *ctx*)", got)
+	}
+	if _, ok := ctx.LookupNodeData(inner); !ok {
+		t.Fatal("nested node did not run")
 	}
 }

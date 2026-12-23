@@ -372,9 +372,9 @@ func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
 		"active-base-dir*", "compose-graph*", "compose-parallel*", "compose-test-suite*",
 		"coerce-component*", "coerce-node*", "run-branches*", "run-test-suite*", "with-cleanup*",
 		"ensure-python-op*", "run-targets*", "run-with-cleanup*",
-		"graph?*", "node?*", "file-node", "test-suite-op",
+		"graph?*", "node?*", "file-node", "test-suite-op", "*ctx*",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
-		"resolve-node*", "name-node*", "run-parallel*",
+		"node-field*", "resolve-node*", "name-node*", "run-parallel*",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Source("test.ent", fmt.Sprintf("(%s)", name))
@@ -383,6 +383,19 @@ func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), name) {
 				t.Errorf("error = %q, want it to mention %s", err, name)
+			}
+		})
+	}
+}
+
+// TestNodeHelpersArePublic proves the two convenience helpers are referable
+// from a .ent file while the shared primitive and binding var stay private.
+func TestNodeHelpersArePublic(t *testing.T) {
+	for _, name := range []string{"node-status", "node-result"} {
+		t.Run(name, func(t *testing.T) {
+			src := fmt.Sprintf("(defn probe [n] (%s n))", name)
+			if _, err := Source("test.ent", src); err != nil {
+				t.Fatalf("%s is not resolvable from a .ent file: %v", name, err)
 			}
 		})
 	}

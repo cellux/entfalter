@@ -1,7 +1,8 @@
 ;; Ent's internal node surface, compiled once into the `ent.core` namespace at
-;; startup. The Go primitives `add-node*`, `node-op*`, `node-args*`, and `rpc*`
-;; are supplied by internal/core before this file is compiled; `exec` is public
-;; and referred into every user script namespace (ent.scripts.<NAME>). The
+;; startup. The Go primitives `add-node*`, `node-op*`, `node-args*`, `rpc*`, and
+;; `node-field*` are supplied by internal/core before this file is compiled;
+;; `exec` is public and referred into every user script namespace
+;; (ent.scripts.<NAME>). The
 ;; `run-node` multimethod dispatches node execution on the node's operator var.
 
 (defn- ent-type-name [x]
@@ -154,12 +155,41 @@
       (ensure-python-op* ctx wire-op (py/transpile-op op-var)))
     (apply rpc* ctx node wire-op args)))
 
+;; *ctx* is the active node execution context, bound by RunNode for the dynamic
+;; extent of each node `run` invocation. It is a private implementation detail:
+;; node code reaches it through node-status and node-result, never directly.
+(def ^:private ^:dynamic *ctx* nil)
+
 ;; resolve-node returns the latest snapshot of `node` in `ctx`: any runtime
 ;; data a previous `run` attached to it, or its load-time `prepare` data when no
 ;; runtime data has been stored yet. Downstream nodes read it with normal Clojure
 ;; lookup, e.g. (:result (resolve-node ctx prev)).
 (defn resolve-node [ctx node]
   (resolve-node* ctx node))
+
+;; node-status and node-result inspect a preceding node's runtime snapshot
+;; without threading `ctx` through every call: (node-result prev) is
+;; (:result (resolve-node ctx prev)) and (node-status prev) is
+;; (:status (resolve-node ctx prev)). Both require an active node execution
+;; context and raise otherwise; a missing field resolves to nil.
+;;
+;; node-result also mirrors `get`/`get-in` for the common lookup forms: a
+;; vector second argument is a get-in path, any other second argument is a
+;; direct key, and an optional third argument supplies the not-found value.
+(defn node-status [node]
+  (node-field* "node-status" *ctx* node :status))
+
+(defn node-result
+  ([node]
+   (node-field* "node-result" *ctx* node :result))
+  ([node key-or-path]
+   (if (vector? key-or-path)
+     (get-in (node-result node) key-or-path)
+     (get (node-result node) key-or-path)))
+  ([node key-or-path not-found]
+   (if (vector? key-or-path)
+     (get-in (node-result node) key-or-path not-found)
+     (get (node-result node) key-or-path not-found))))
 
 ;; named is the single explicit way to name a node in the active graph. It
 ;; coerces a node/graph/path/vector value to a single node and returns that
