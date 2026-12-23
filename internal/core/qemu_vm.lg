@@ -772,6 +772,6 @@
     (assoc node :cfg (normalize-qemu-vm-cfg cfg)))
   (run [ctx node]
     (let [res (py-rpc ctx node #'qemu-vm-op (get node :cfg cfg))]
-      (when (= "running" (get res "state"))
+      (when (= "running" (get res :state))
         (register-target* ctx node res))
       (assoc node :result res))))

@@ -272,8 +272,8 @@ func EvalRequest(requestID int, source string) Request {
 // DecodeValue converts a JSON-decoded value (as produced by encoding/json with
 // default settings) into a native let-go value. Whole numbers within int64
 // range become vm.Int, fractional numbers become vm.Float, arrays become
-// vectors, and objects become persistent maps with string keys. Nil becomes
-// vm.NIL.
+// vectors, and objects become persistent maps with keyword keys so ordinary
+// results are read uniformly with (get result :stdout). Nil becomes vm.NIL.
 func DecodeValue(v any) (vm.Value, error) {
 	switch x := v.(type) {
 	case nil:
@@ -323,7 +323,7 @@ func DecodeValue(v any) (vm.Value, error) {
 			if err != nil {
 				return vm.NIL, err
 			}
-			kvs = append(kvs, vm.String(k), decoded)
+			kvs = append(kvs, vm.Keyword(k), decoded)
 		}
 		return vm.NewPersistentMap(kvs), nil
 	default:

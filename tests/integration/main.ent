@@ -1,0 +1,9 @@
+;; Slow Ent CI suite: user-facing qemu-vm workflows, including running graphs
+;; on a VM target and cleaning the VM up.
+;;
+;; Run with: make test-ent-integration   (or: ./ent tests/integration/main.ent)
+;;
+;; Prerequisites: qemu-system-x86_64, qemu-img, ssh, ssh-keygen, and either
+;; network access or a cached image. ENT_QEMU_IMAGE overrides the image URL;
+;; the cache lives under the repository .cache/ directory.
+(test-suite "qemu-exec.ent" "qemu-python-node.ent" "qemu-idempotent.ent" "qemu-parallel.ent")

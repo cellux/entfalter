@@ -1,0 +1,20 @@
+;; Ordinary local `exec` workflows: shell form, argv form, and status.
+
+(def shell-out (exec "printf 'shell-ok'"))
+(def argv-out (exec ["printf" "argv-ok"]))
+(def failing (exec ["sh" "-c" "exit 7"]))
+
+(check "shell form executes through a shell"
+  (= "shell-ok" (get (:result (resolve-node ctx shell-out)) :stdout)))
+
+(check "argv form executes without a shell"
+  (= "argv-ok" (get (:result (resolve-node ctx argv-out)) :stdout)))
+
+(check "successful command status is 0"
+  (= 0 (get (:result (resolve-node ctx argv-out)) :status)))
+
+(check "nonzero command status is ordinary data"
+  (= 7 (get (:result (resolve-node ctx failing)) :status)))
+
+(check "nonzero command is a domain failure"
+  (= :failed (:status (resolve-node ctx failing))))

@@ -369,11 +369,12 @@ func TestAssocSharesCanonicalIdentity(t *testing.T) {
 func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
 	for _, name := range []string{
 		"add-node*", "node-op*", "node-args*", "rpc*", "run-node",
-		"active-base-dir*", "with-graph*", "import-file*", "with-cleanup*",
+		"active-base-dir*", "compose-graph*", "compose-parallel*", "compose-test-suite*",
+		"coerce-component*", "coerce-node*", "run-branches*", "run-test-suite*", "with-cleanup*",
 		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
-		"graph?*", "node?*",
+		"graph?*", "node?*", "file-node", "test-suite-op",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
-		"resolve-node*", "name-node*", "parallel-branch*", "parallel-node*", "run-parallel*",
+		"resolve-node*", "name-node*", "run-parallel*",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Source("test.ent", fmt.Sprintf("(%s)", name))
@@ -711,7 +712,7 @@ func TestExampleFile(t *testing.T) {
 	})
 }
 
-// --- Graph composition: (graph ...), (with-cleanup ...), (import ...) ---
+// --- Graph composition: (graph ...), (parallel ...), (with-cleanup ...), paths ---
 
 func TestGraphMacroCapturesNodes(t *testing.T) {
 	g := mustLoad(t, `(with-cleanup (graph (exec "a") (exec "b")) (exec "c"))`)
@@ -726,11 +727,16 @@ func TestGraphMacroCapturesNodes(t *testing.T) {
 		t.Fatalf("with-cleanup args = %d, want 2", len(n.Args))
 	}
 	body, ok := graph.UnwrapGraph(n.Args[0])
-	if !ok {
-		t.Fatalf("body arg = %T, want ent.graph", n.Args[0])
+	if !ok || body.Len() != 1 {
+		t.Fatalf("body = %v (ok=%v), want a one-node component graph", body, ok)
 	}
-	if body.Len() != 2 {
-		t.Fatalf("body graph has %d nodes, want 2", body.Len())
+	comp := body.Nodes()[0]
+	if comp.Op.VarName() != "graph" {
+		t.Fatalf("body node op = %s, want graph", comp.Op.VarName())
+	}
+	branches, ok := comp.Args[0].(vm.ArrayVector)
+	if !ok || len(branches) != 2 {
+		t.Fatalf("graph branches = %v, want 2", comp.Args[0])
 	}
 	cleanup, ok := graph.UnwrapGraph(n.Args[1])
 	if !ok || cleanup.Len() != 1 {
@@ -797,10 +803,10 @@ func TestRunValidation(t *testing.T) {
 	}
 }
 
-func TestImportLoadsRelativeFile(t *testing.T) {
+func TestFilePathLoadsRelativeFile(t *testing.T) {
 	dir := t.TempDir()
 	writeEnt(t, dir, "lib.ent", `(named :lib-node (exec "lib"))`)
-	writeEnt(t, dir, "main.ent", `(with-cleanup (graph (import "lib.ent")) (exec "cleanup"))`)
+	writeEnt(t, dir, "main.ent", `(with-cleanup (graph "lib.ent") (exec "cleanup"))`)
 
 	g, err := File(filepath.Join(dir, "main.ent"))
 	if err != nil {
@@ -810,29 +816,34 @@ func TestImportLoadsRelativeFile(t *testing.T) {
 		t.Fatalf("outer graph has %d nodes, want 1", g.Len())
 	}
 	body, ok := graph.UnwrapGraph(g.Nodes()[0].Args[0])
-	if !ok {
-		t.Fatal("body is not an ent.graph")
+	if !ok || body.Len() != 1 {
+		t.Fatalf("body = %v (ok=%v), want one file-composition node", body, ok)
 	}
-	if body.Len() != 1 || body.Nodes()[0].Name != "lib-node" {
-		t.Fatalf("imported graph nodes = %v", body.Nodes())
+	fileNode := body.Nodes()[0]
+	if fileNode.Name != "lib" {
+		t.Fatalf("file node name = %q, want lib", fileNode.Name)
+	}
+	loaded, ok := graph.UnwrapGraph(fileNode.Args[0])
+	if !ok || loaded.Len() != 1 || loaded.Nodes()[0].Name != "lib-node" {
+		t.Fatalf("loaded graph nodes = %v", loaded)
 	}
 }
 
-func TestImportNested(t *testing.T) {
+func TestFilePathNested(t *testing.T) {
 	dir := t.TempDir()
 	writeEnt(t, dir, "c.ent", `(exec "c")`)
-	writeEnt(t, dir, "b.ent", `(with-cleanup (graph (import "c.ent")) (exec "bc"))`)
-	writeEnt(t, dir, "a.ent", `(with-cleanup (graph (import "b.ent")) (exec "ac"))`)
+	writeEnt(t, dir, "b.ent", `(with-cleanup (graph "c.ent") (exec "bc"))`)
+	writeEnt(t, dir, "a.ent", `(with-cleanup (graph "b.ent") (exec "ac"))`)
 
 	if _, err := File(filepath.Join(dir, "a.ent")); err != nil {
-		t.Fatalf("nested import: %v", err)
+		t.Fatalf("nested file reference: %v", err)
 	}
 }
 
-func TestImportDirectCycle(t *testing.T) {
+func TestFilePathDirectCycle(t *testing.T) {
 	dir := t.TempDir()
-	writeEnt(t, dir, "a.ent", `(with-cleanup (graph (import "b.ent")) (exec "ac"))`)
-	writeEnt(t, dir, "b.ent", `(with-cleanup (graph (import "a.ent")) (exec "bc"))`)
+	writeEnt(t, dir, "a.ent", `(with-cleanup (graph "b.ent") (exec "ac"))`)
+	writeEnt(t, dir, "b.ent", `(with-cleanup (graph "a.ent") (exec "bc"))`)
 
 	_, err := File(filepath.Join(dir, "a.ent"))
 	if err == nil {
@@ -843,18 +854,18 @@ func TestImportDirectCycle(t *testing.T) {
 	}
 }
 
-func TestImportIndirectCycle(t *testing.T) {
+func TestFilePathIndirectCycle(t *testing.T) {
 	dir := t.TempDir()
-	writeEnt(t, dir, "a.ent", `(with-cleanup (graph (import "b.ent")) (exec "a"))`)
-	writeEnt(t, dir, "b.ent", `(with-cleanup (graph (import "c.ent")) (exec "b"))`)
-	writeEnt(t, dir, "c.ent", `(with-cleanup (graph (import "a.ent")) (exec "c"))`)
+	writeEnt(t, dir, "a.ent", `(with-cleanup (graph "b.ent") (exec "a"))`)
+	writeEnt(t, dir, "b.ent", `(with-cleanup (graph "c.ent") (exec "b"))`)
+	writeEnt(t, dir, "c.ent", `(with-cleanup (graph "a.ent") (exec "c"))`)
 
 	if _, err := File(filepath.Join(dir, "a.ent")); err == nil || !strings.Contains(err.Error(), "import cycle") {
 		t.Fatalf("err = %v, want an import cycle", err)
 	}
 }
 
-func TestImportActiveNamespaceCollision(t *testing.T) {
+func TestFilePathActiveNamespaceCollision(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "a"), 0o755); err != nil {
 		t.Fatal(err)
@@ -862,7 +873,7 @@ func TestImportActiveNamespaceCollision(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "b"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeEnt(t, filepath.Join(dir, "a"), "foo.ent", `(with-cleanup (graph (import "../b/foo.ent")) (exec "a"))`)
+	writeEnt(t, filepath.Join(dir, "a"), "foo.ent", `(with-cleanup (graph "../b/foo.ent") (exec "a"))`)
 	writeEnt(t, filepath.Join(dir, "b"), "foo.ent", `(exec "b")`)
 
 	_, err := File(filepath.Join(dir, "a", "foo.ent"))
@@ -874,18 +885,37 @@ func TestImportActiveNamespaceCollision(t *testing.T) {
 	}
 }
 
-func TestImportPathValidation(t *testing.T) {
+func TestFilePathValidation(t *testing.T) {
 	for name, src := range map[string]string{
-		"empty string": `(import "")`,
-		"non-string":   `(import 1)`,
-		"missing file": `(import "does-not-exist.ent")`,
-		"invalid name": `(import "no/../bad name.ent")`,
+		"empty string":   `(graph "")`,
+		"non-string":     `(graph 1)`,
+		"missing file":   `(graph "does-not-exist.ent")`,
+		"invalid name":   `(graph "no/../bad name.ent")`,
+		"no .ent suffix": `(graph "noext")`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Source("test.ent", src); err == nil {
 				t.Fatalf("Source(%q) succeeded, want an error", src)
 			}
 		})
+	}
+}
+
+func TestNamedCoercesFilePath(t *testing.T) {
+	dir := t.TempDir()
+	writeEnt(t, dir, "lib.ent", `(exec "lib")`)
+	writeEnt(t, dir, "main.ent", `(with-cleanup (graph (named :custom "lib.ent")) (exec "cleanup"))`)
+
+	g, err := File(filepath.Join(dir, "main.ent"))
+	if err != nil {
+		t.Fatalf("File: %v", err)
+	}
+	body, ok := graph.UnwrapGraph(g.Nodes()[0].Args[0])
+	if !ok || body.Len() != 1 {
+		t.Fatalf("body = %v (ok=%v), want one named file node", body, ok)
+	}
+	if got := body.Nodes()[0].Name; got != "custom" {
+		t.Fatalf("file node name = %q, want custom", got)
 	}
 }
 

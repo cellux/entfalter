@@ -17,5 +17,5 @@
            :state-dir "../.cache/vms"}]
   (with-cleanup
     (let [vm (qemu-vm cfg)]
-      (run vm (import "exec.ent")))
+      (run vm "exec.ent"))
     (qemu-vm (assoc cfg :state :absent))))

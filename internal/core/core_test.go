@@ -51,14 +51,12 @@ type fakeContext struct {
 
 	ensured   []string
 	loadedOps map[string]bool
-	reported  []reportCall
 	subGraphs []*graph.Graph
 	runOn     []*graph.Node
 	targets   map[*graph.Node]Target
 	nodeState map[*graph.Node]*vm.PersistentMap
 
 	ensureErr  error
-	reportErr  error
 	runSubErr  error
 	runOnErr   error
 	setNodeErr error
@@ -73,11 +71,6 @@ type fakeContext struct {
 	parallelOutcomes []BranchOutcome
 }
 
-type reportCall struct {
-	node   *graph.Node
-	result any
-}
-
 func (c *fakeContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Value, error) {
 	c.calls = append(c.calls, rpcCall{node: node, op: op, args: append([]vm.Value(nil), args...)})
 	return c.ret, c.err
@@ -90,11 +83,6 @@ func (c *fakeContext) EnsurePythonOp(name, source string) error {
 
 func (c *fakeContext) HasPythonOp(name string) bool {
 	return c.loadedOps[name]
-}
-
-func (c *fakeContext) ReportNode(node *graph.Node, result any) error {
-	c.reported = append(c.reported, reportCall{node: node, result: result})
-	return c.reportErr
 }
 
 func (c *fakeContext) RunSubGraph(g *graph.Graph) error {
@@ -136,6 +124,10 @@ func (c *fakeContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool)
 func (c *fakeContext) RunOnTarget(node *graph.Node, target Target, subGraph *graph.Graph) error {
 	c.runOn = append(c.runOn, node)
 	return c.runOnErr
+}
+
+func (c *fakeContext) RunTestSuite(node *graph.Node, branches []*graph.Graph) ([]BranchOutcome, error) {
+	return c.RunParallel(node, branches)
 }
 
 func (c *fakeContext) RunParallel(node *graph.Node, branches []*graph.Graph) ([]BranchOutcome, error) {
@@ -185,7 +177,10 @@ func TestExecVarIdentity(t *testing.T) {
 
 func TestPublicAndPrivateVars(t *testing.T) {
 	pub := Namespace().PublicVars()
-	want := []string{"exec", "graph", "import", "with-cleanup", "run", "qemu-vm", "defnode", "py-rpc", "resolve-node", "named", "parallel"}
+	want := []string{
+		"exec", "graph", "with-cleanup", "run", "qemu-vm", "defnode", "py-rpc",
+		"resolve-node", "named", "parallel", "check", "check-node", "test-suite",
+	}
 	if len(pub) != len(want) {
 		t.Fatalf("ent.core has %d public vars (%v), want %v", len(pub), keys(pub), want)
 	}
@@ -197,11 +192,12 @@ func TestPublicAndPrivateVars(t *testing.T) {
 
 	priv := []string{
 		"add-node*", "node-op*", "node-args*", "rpc*",
-		"active-base-dir*", "with-graph*", "import-file*", "with-cleanup*",
-		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
-		"graph?*", "node?*", "run-node",
+		"active-base-dir*", "compose-graph*", "compose-parallel*", "compose-test-suite*",
+		"coerce-component*", "coerce-node*", "run-branches*", "run-test-suite*",
+		"with-cleanup*", "ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
+		"graph?*", "node?*", "run-node", "file-node", "test-suite-op",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
-		"resolve-node*", "name-node*", "parallel-branch*", "parallel-node*", "run-parallel*",
+		"resolve-node*", "name-node*", "run-parallel*",
 	}
 	for _, name := range priv {
 		v := Namespace().LookupLocal(vm.Symbol(name))
@@ -636,69 +632,88 @@ func TestActiveBaseDirPrim(t *testing.T) {
 	}
 }
 
-func TestWithGraphPrim(t *testing.T) {
+func TestComposeGraphPrim(t *testing.T) {
 	outer := graph.New()
-	inner := graph.New()
-	fn, err := vm.NativeFnType.Wrap(func([]vm.Value) (vm.Value, error) {
-		if _, err := primFn(t, "add-node*").Invoke([]vm.Value{ExecVar(), vm.String("x")}); err != nil {
-			return vm.NIL, err
+	newThunk := func(cmd string) vm.Value {
+		fn, err := vm.NativeFnType.Wrap(func([]vm.Value) (vm.Value, error) {
+			return primFn(t, "add-node*").Invoke([]vm.Value{ExecVar(), vm.String(cmd)})
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if _, err := primFn(t, "add-node*").Invoke([]vm.Value{ExecVar(), vm.String("y")}); err != nil {
-			return vm.NIL, err
-		}
-		return vm.NIL, nil
-	})
-	if err != nil {
-		t.Fatal(err)
+		return fn
 	}
+	thunks := vm.NewArrayVector([]vm.Value{newThunk("x"), newThunk("y")})
 
-	var sub *graph.Graph
-	err = WithLoadContext(outer, "", nil, func() error {
-		v, err := primFn(t, "with-graph*").Invoke([]vm.Value{fn.(vm.Fn)})
+	var node *graph.Node
+	err := WithLoadContext(outer, "", nil, func() error {
+		v, err := primFn(t, "compose-graph*").Invoke([]vm.Value{vm.NIL, thunks})
 		if err != nil {
 			return err
 		}
-		sub, _ = graph.UnwrapGraph(v)
+		node, _ = graph.UnwrapNode(v)
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = inner
-	if sub == nil || sub.Len() != 2 {
-		t.Fatalf("with-graph* returned %v, want a 2-node graph", sub)
+	if node == nil || node.Op.VarName() != "graph" {
+		t.Fatalf("compose-graph* = %v, want a graph composition node", node)
+	}
+	args, ok := node.Args[0].(vm.ArrayVector)
+	if !ok || len(args) != 2 {
+		t.Fatalf("graph branches = %v, want 2 component graphs", node.Args[0])
 	}
 	if outer.Len() != 0 {
 		t.Fatalf("outer graph has %d nodes, want 0", outer.Len())
 	}
 
-	if _, err := primFn(t, "with-graph*").Invoke([]vm.Value{fn.(vm.Fn)}); err == nil {
-		t.Fatal("with-graph* succeeded with no load")
+	if _, err := primFn(t, "compose-graph*").Invoke([]vm.Value{vm.NIL, thunks}); err == nil {
+		t.Fatal("compose-graph* succeeded with no load")
 	}
 }
 
-func TestWithGraphPassesThroughImportedGraph(t *testing.T) {
+func TestCoerceComponentPrim(t *testing.T) {
 	imported := graph.New()
 	imported.Add(ExecVar(), vm.String("imported"))
-	fn, err := vm.NativeFnType.Wrap(func([]vm.Value) (vm.Value, error) {
-		return graph.WrapGraph(imported), nil
-	})
+	node := graph.New().Add(ExecVar(), vm.String("node"))
+
+	assertGraph := func(v vm.Value, wantLen int, what string) *graph.Graph {
+		t.Helper()
+		g, ok := graph.UnwrapGraph(v)
+		if !ok {
+			t.Fatalf("%s: coerce-component* = %T, want an ent.graph", what, v)
+		}
+		if g.Len() != wantLen {
+			t.Fatalf("%s: graph has %d nodes, want %d", what, g.Len(), wantLen)
+		}
+		return g
+	}
+
+	v, err := primFn(t, "coerce-component*").Invoke([]vm.Value{graph.WrapGraph(imported)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = WithActiveGraph(graph.New(), func() error {
-		v, err := primFn(t, "with-graph*").Invoke([]vm.Value{fn.(vm.Fn)})
-		if err != nil {
-			return err
-		}
-		got, ok := graph.UnwrapGraph(v)
-		if !ok || got != imported {
-			return fmt.Errorf("with-graph* = %v, want the imported graph", got)
-		}
-		return nil
-	})
+	if g := assertGraph(v, 1, "graph"); g.Nodes()[0] != imported.Nodes()[0] {
+		t.Fatal("graph component lost node identity")
+	}
+
+	v, err = primFn(t, "coerce-component*").Invoke([]vm.Value{graph.WrapNode(node)})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if g := assertGraph(v, 1, "node"); g.Nodes()[0] != node {
+		t.Fatal("node component lost node identity")
+	}
+
+	v, err = primFn(t, "coerce-component*").Invoke([]vm.Value{vm.NewArrayVector([]vm.Value{graph.WrapNode(node), graph.WrapGraph(imported)})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGraph(v, 2, "vector")
+
+	if _, err := primFn(t, "coerce-component*").Invoke([]vm.Value{vm.MakeInt(7)}); err == nil {
+		t.Fatal("coerce-component* accepted an integer")
 	}
 }
 
@@ -809,10 +824,10 @@ func TestRegisterTargetPrim(t *testing.T) {
 	ctx := &fakeContext{}
 	node := graph.New().Add(ExecVar(), vm.String("x"))
 	target := vm.Map{
-		vm.String("host"):     vm.String("127.0.0.1"),
-		vm.String("port"):     vm.MakeInt(2222),
-		vm.String("user"):     vm.String("ent"),
-		vm.String("key_path"): vm.String("/k"),
+		vm.Keyword("host"):     vm.String("127.0.0.1"),
+		vm.Keyword("port"):     vm.MakeInt(2222),
+		vm.Keyword("user"):     vm.String("ent"),
+		vm.Keyword("key_path"): vm.String("/k"),
 	}
 	if _, err := primFn(t, "register-target*").Invoke([]vm.Value{wrapContext(ctx), graph.WrapNode(node), target}); err != nil {
 		t.Fatal(err)
@@ -823,10 +838,10 @@ func TestRegisterTargetPrim(t *testing.T) {
 	}
 
 	for name, bad := range map[string]vm.Map{
-		"missing host": {vm.String("port"): vm.MakeInt(1), vm.String("user"): vm.String("u"), vm.String("key_path"): vm.String("k")},
-		"port zero":    {vm.String("host"): vm.String("h"), vm.String("port"): vm.MakeInt(0), vm.String("user"): vm.String("u"), vm.String("key_path"): vm.String("k")},
-		"empty user":   {vm.String("host"): vm.String("h"), vm.String("port"): vm.MakeInt(1), vm.String("user"): vm.String(""), vm.String("key_path"): vm.String("k")},
-		"empty key":    {vm.String("host"): vm.String("h"), vm.String("port"): vm.MakeInt(1), vm.String("user"): vm.String("u"), vm.String("key_path"): vm.String("")},
+		"missing host": {vm.Keyword("port"): vm.MakeInt(1), vm.Keyword("user"): vm.String("u"), vm.Keyword("key_path"): vm.String("k")},
+		"port zero":    {vm.Keyword("host"): vm.String("h"), vm.Keyword("port"): vm.MakeInt(0), vm.Keyword("user"): vm.String("u"), vm.Keyword("key_path"): vm.String("k")},
+		"empty user":   {vm.Keyword("host"): vm.String("h"), vm.Keyword("port"): vm.MakeInt(1), vm.Keyword("user"): vm.String(""), vm.Keyword("key_path"): vm.String("k")},
+		"empty key":    {vm.Keyword("host"): vm.String("h"), vm.Keyword("port"): vm.MakeInt(1), vm.Keyword("user"): vm.String("u"), vm.Keyword("key_path"): vm.String("")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := primFn(t, "register-target*").Invoke([]vm.Value{wrapContext(ctx), graph.WrapNode(node), bad}); err == nil {
@@ -844,7 +859,7 @@ func TestRunTargetsPrim(t *testing.T) {
 	ctx.RegisterTarget(targetNode, Target{Host: "127.0.0.1", Port: 2222, User: "ent", IdentityFile: "/k"})
 	sub := graph.New()
 
-	_, err := primFn(t, "run-targets*").Invoke([]vm.Value{
+	v, err := primFn(t, "run-targets*").Invoke([]vm.Value{
 		wrapContext(ctx),
 		graph.WrapNode(runNode),
 		vm.NewArrayVector([]vm.Value{graph.WrapNode(targetNode)}),
@@ -856,16 +871,13 @@ func TestRunTargetsPrim(t *testing.T) {
 	if len(ctx.runOn) != 1 || ctx.runOn[0] != targetNode {
 		t.Fatalf("runOn = %v, want the target node", ctx.runOn)
 	}
-	if len(ctx.reported) != 1 {
-		t.Fatalf("reported %d times, want 1", len(ctx.reported))
-	}
-	result, ok := ctx.reported[0].result.(map[string]any)
+	result, ok := v.(*vm.PersistentMap)
 	if !ok {
-		t.Fatalf("result = %T", ctx.reported[0].result)
+		t.Fatalf("result = %T", v)
 	}
-	refs, ok := result["targets"].([]any)
+	refs, ok := result.ValueAt(vm.Keyword("targets")).(vm.ArrayVector)
 	if !ok || len(refs) != 1 {
-		t.Fatalf("targets = %#v", result["targets"])
+		t.Fatalf("targets = %#v", result.ValueAt(vm.Keyword("targets")))
 	}
 
 	// An unregistered target is rejected.
@@ -916,7 +928,6 @@ func TestMarkingContextMarksEveryMethod(t *testing.T) {
 	inner := &fakeContext{
 		err:         sentinel,
 		ensureErr:   sentinel,
-		reportErr:   sentinel,
 		runSubErr:   sentinel,
 		runOnErr:    sentinel,
 		setNodeErr:  sentinel,
@@ -933,9 +944,6 @@ func TestMarkingContextMarksEveryMethod(t *testing.T) {
 	}
 	if err := ctx.EnsurePythonOp("n", "s"); !errors.Is(err, sentinel) {
 		t.Errorf("EnsurePythonOp err = %v", err)
-	}
-	if err := ctx.ReportNode(node, nil); !errors.Is(err, sentinel) {
-		t.Errorf("ReportNode err = %v", err)
 	}
 	if err := ctx.RunSubGraph(graph.New()); !errors.Is(err, sentinel) {
 		t.Errorf("RunSubGraph err = %v", err)
@@ -1215,11 +1223,11 @@ func TestParallelMacroInlineBranches(t *testing.T) {
 	}
 }
 
-func TestParallelMacroCollectionOfGraphs(t *testing.T) {
+func TestParallelMacroExplicitComponents(t *testing.T) {
 	g := mustCompileLoad(t, "coretest.par-vec", `
 (def a (graph (named :a (exec "one"))))
 (def b (graph (named :b (exec "two"))))
-(parallel [a b])
+(parallel a b)
 `)
 	if g.Len() != 1 {
 		t.Fatalf("outer graph has %d nodes, want 1", g.Len())
@@ -1231,13 +1239,22 @@ func TestParallelMacroCollectionOfGraphs(t *testing.T) {
 }
 
 func TestParallelLoadValidation(t *testing.T) {
-	cases := map[string]string{
+	// Empty forms are no-ops, not errors.
+	for name, src := range map[string]string{
 		"zero branches":    `(parallel)`,
-		"non-graph branch": `(parallel 5)`,
 		"empty collection": `(parallel [])`,
-		"duplicate names":  `(parallel (named :a (exec "x")) (named :a (exec "y")))`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := compileLoad("coretest.par-empty", src); err != nil {
+				t.Fatalf("compileLoad(%q): %v, want an empty no-op", src, err)
+			}
+		})
 	}
-	for name, src := range cases {
+
+	for name, src := range map[string]string{
+		"non-graph branch": `(parallel 5)`,
+		"duplicate names":  `(parallel (named :a (exec "x")) (named :a (exec "y")))`,
+	} {
 		t.Run(name, func(t *testing.T) {
 			g, err := compileLoad("coretest.par-bad", src)
 			if err == nil {
@@ -1259,11 +1276,16 @@ func TestParallelLazyNodesNeedRealization(t *testing.T) {
 		t.Fatalf("failed branch leaked %d nodes", g.Len())
 	}
 
-	g = mustCompileLoad(t, "coretest.realized", `(parallel (graph (doall (map exec ["a" "b"]))))`)
+	// Forcing the collection inside the component graph realizes both commands
+	// as one sequential branch.
+	g = mustCompileLoad(t, "coretest.realized", `(parallel (graph (doall (map exec ["a" "b"]))) (exec "z"))`)
 	branches := g.Nodes()[0].Args[0].(vm.ArrayVector)
+	if len(branches) != 2 {
+		t.Fatalf("expected two branches, got %v", branches)
+	}
 	branch, ok := graph.UnwrapGraph(branches[0])
-	if len(branches) != 1 || !ok || branch.Len() != 2 {
-		t.Fatalf("expected one branch with both commands, got %v", branches)
+	if !ok || branch.Len() != 2 {
+		t.Fatalf("expected the realized branch to hold both commands, got %v", branches[0])
 	}
 }
 
@@ -1316,12 +1338,12 @@ func TestRunNodeParallelAttachesResult(t *testing.T) {
 	if !ok {
 		t.Fatalf(":result = %v, want a map", resolved.(vm.Lookup).ValueAt(vm.Keyword("result")))
 	}
-	if got := res.ValueAt(vm.String("status")); got != vm.MakeInt(0) {
-		t.Fatalf(":result status = %v, want 0", got)
+	if got := res.ValueAt(vm.Keyword("status")); got != vm.Keyword("ok") {
+		t.Fatalf(":result status = %v, want :ok", got)
 	}
-	brs, ok := res.ValueAt(vm.String("branches")).(vm.ArrayVector)
+	brs, ok := res.ValueAt(vm.Keyword("children")).(vm.ArrayVector)
 	if !ok || len(brs) != 2 {
-		t.Fatalf(":result branches = %#v, want 2", res.ValueAt(vm.String("branches")))
+		t.Fatalf(":result children = %#v, want 2", res.ValueAt(vm.Keyword("children")))
 	}
 }
 
@@ -1437,7 +1459,7 @@ func checkConcurrentBindings(t *testing.T, expr, first, second string) {
 }
 
 func TestResolveNodeReadsParallelNamedChild(t *testing.T) {
-	g := mustCompileLoad(t, "coretest.par-resolve", `(parallel (named :a (exec "x")))`)
+	g := mustCompileLoad(t, "coretest.par-resolve", `(parallel (named :a (exec "x")) (named :b (exec "y")))`)
 	p := g.Nodes()[0]
 	m := p.Data.ValueAt(vm.Keyword("nodes")).(*vm.PersistentMap)
 	child, ok := graph.UnwrapNode(m.ValueAt(vm.Keyword("a")))
@@ -1470,11 +1492,11 @@ func TestQemuVMDefmethodInstallsOperatorAndRegistersTarget(t *testing.T) {
 	for _, state := range []string{"running", "stopped", "absent"} {
 		t.Run(state, func(t *testing.T) {
 			ret := pmap(
-				vm.String("state"), vm.String(state),
-				vm.String("host"), vm.String("127.0.0.1"),
-				vm.String("port"), vm.MakeInt(2222),
-				vm.String("user"), vm.String("ent"),
-				vm.String("key_path"), vm.String("/k"),
+				vm.Keyword("state"), vm.String(state),
+				vm.Keyword("host"), vm.String("127.0.0.1"),
+				vm.Keyword("port"), vm.MakeInt(2222),
+				vm.Keyword("user"), vm.String("ent"),
+				vm.Keyword("key_path"), vm.String("/k"),
 			)
 			ctx := &fakeContext{ret: ret}
 			if err := RunNode(ctx, node); err != nil {

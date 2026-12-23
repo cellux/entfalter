@@ -38,6 +38,19 @@ type Graph struct {
 // New returns an empty graph.
 func New() *Graph { return &Graph{} }
 
+// NewWithNodes returns a graph holding the given existing nodes in order. It
+// does not reassign IDs or validate membership: it is how a single node or an
+// already-loaded file graph becomes a graph-valued component.
+func NewWithNodes(nodes ...*Node) *Graph {
+	return &Graph{nodes: append([]*Node(nil), nodes...)}
+}
+
+// AppendNodes appends existing nodes to the graph without reassigning IDs. It
+// is how component graphs are concatenated for sequential composition.
+func (g *Graph) AppendNodes(nodes ...*Node) {
+	g.nodes = append(g.nodes, nodes...)
+}
+
 // Name returns the graph's optional display label (for example the source
 // file's base name set by internal/load). It is empty for anonymous inline
 // graphs.
@@ -87,6 +100,28 @@ func (g *Graph) SetNodeName(node *Node, name string) error {
 	}
 	if node.Name != "" && node.Name != name {
 		return fmt.Errorf("node %d is already named %q, cannot rename to %q", node.ID, node.Name, name)
+	}
+	for _, n := range g.nodes {
+		if n != node && n.Name == name {
+			return fmt.Errorf("duplicate node name %q in graph", name)
+		}
+	}
+	node.Name = name
+	return nil
+}
+
+// SetDetachedNodeName names a synthetic component node (for example a file or
+// composition node produced by coercion) that is not registered in this graph.
+// It applies the same name validation and duplicate check as SetNodeName but
+// does not require membership, and it permits overriding a synthetic default
+// name (for example a file node's basename), so `named` can name a path/graph
+// component.
+func (g *Graph) SetDetachedNodeName(node *Node, name string) error {
+	if node == nil {
+		return fmt.Errorf("graph: node is nil")
+	}
+	if !ValidNodeName(name) {
+		return fmt.Errorf("graph: invalid node name %q", name)
 	}
 	for _, n := range g.nodes {
 		if n != node && n.Name == name {

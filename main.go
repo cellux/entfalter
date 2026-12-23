@@ -36,8 +36,8 @@ func run(args []string) int {
 	}
 
 	if err := engine.Run(sessionFactory(cfg), g, engine.DefaultReporter()); err != nil {
-		if errors.Is(err, engine.ErrNodeFailed) {
-			// The failing response was already forwarded to stdout.
+		if errors.Is(err, engine.ErrNodeFailed) || errors.Is(err, engine.ErrTestFailed) {
+			// The failing node/test outcome was already reported to stdout.
 			return 1
 		}
 		fmt.Fprintln(os.Stderr, "ent:", err)

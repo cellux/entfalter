@@ -61,22 +61,14 @@ func stringGraph(cmds ...string) *graph.Graph {
 
 // reportCall records one Reporter invocation.
 type reportCall struct {
-	nodeID int
-	target *protocol.NodeRef
-	resp   protocol.Response
-	raw    string
-}
-
-type resultCall struct {
-	nodeID int
-	target *protocol.NodeRef
-	result any
+	nodeID  int
+	target  *protocol.NodeRef
+	outcome NodeOutcome
 }
 
 type reporterState struct {
-	calls   []reportCall
-	results []resultCall
-	err     error
+	calls []reportCall
+	err   error
 }
 
 // recordingReporter records Reporter invocations. WithTarget returns a view
@@ -90,13 +82,8 @@ func newRecordingReporter() *recordingReporter {
 	return &recordingReporter{state: &reporterState{}}
 }
 
-func (r *recordingReporter) NodeResponse(node *graph.Node, resp protocol.Response, raw []byte) error {
-	r.state.calls = append(r.state.calls, reportCall{nodeID: node.ID, target: r.target, resp: resp, raw: string(raw)})
-	return r.state.err
-}
-
-func (r *recordingReporter) NodeResult(node *graph.Node, result any) error {
-	r.state.results = append(r.state.results, resultCall{nodeID: node.ID, target: r.target, result: result})
+func (r *recordingReporter) NodeOutcome(node *graph.Node, outcome NodeOutcome) error {
+	r.state.calls = append(r.state.calls, reportCall{nodeID: node.ID, target: r.target, outcome: outcome})
 	return r.state.err
 }
 
@@ -104,7 +91,17 @@ func (r *recordingReporter) WithTarget(target *protocol.NodeRef) Reporter {
 	return &recordingReporter{state: r.state, target: target}
 }
 
-func TestExecuteReportsRawJSONL(t *testing.T) {
+// resultOf returns the reported result body of the single call for nodeID.
+func (r *recordingReporter) resultOf(nodeID int) any {
+	for _, call := range r.state.calls {
+		if call.nodeID == nodeID {
+			return call.outcome.Result
+		}
+	}
+	return nil
+}
+
+func TestExecuteReportsStructuredOutcomes(t *testing.T) {
 	g := graph.New()
 	g.Add(core.ExecVar(), vm.String("date"))
 	second := g.Add(core.ExecVar(), vm.NewArrayVector([]vm.Value{vm.String("date"), vm.String("+%Y")}))
@@ -119,9 +116,19 @@ func TestExecuteReportsRawJSONL(t *testing.T) {
 		t.Fatalf("Execute: %v", err)
 	}
 
-	// The install ack is internal; only node responses are reported.
-	if got, want := out.String(), firstLine+secondLine; got != want {
-		t.Fatalf("output = %q, want %q", got, want)
+	// The install ack is internal; only node outcomes are reported, projected
+	// to JSON with keyword keys and statuses stringified.
+	lines := strings.Split(strings.TrimRight(out.String(), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("output = %q, want 2 lines", out.String())
+	}
+	for i, want := range []string{
+		`{"node":{"id":1},"status":"ok","result":{"status":0,"stderr":"","stdout":"a\n"}}`,
+		`{"node":{"id":2,"name":"date2"},"status":"ok","result":{"status":0,"stderr":"","stdout":"b\n"}}`,
+	} {
+		if lines[i] != want {
+			t.Errorf("line %d = %q, want %q", i, lines[i], want)
+		}
 	}
 
 	if len(s.sent) != 3 {
@@ -164,11 +171,11 @@ func TestExecuteReporterObservesNodesInOrder(t *testing.T) {
 		if call.nodeID != i+1 {
 			t.Errorf("call %d node id = %d, want %d", i, call.nodeID, i+1)
 		}
-		if call.resp.RequestID != i+2 || call.resp.Result == nil {
-			t.Errorf("call %d response = %+v", i, call.resp)
+		if call.outcome.Status != statusOK {
+			t.Errorf("call %d status = %q, want ok", i, call.outcome.Status)
 		}
-		if call.raw != []string{firstLine, secondLine}[i] {
-			t.Errorf("call %d raw = %q, want line %d", i, call.raw, i+1)
+		if _, ok := call.outcome.Result.(*vm.PersistentMap); !ok {
+			t.Errorf("call %d result = %T, want a persistent map", i, call.outcome.Result)
 		}
 	}
 }
@@ -196,26 +203,35 @@ func TestExecuteReporterErrorAborts(t *testing.T) {
 	}
 }
 
-func TestExecuteReportsFailingNodeBeforeErrNodeFailed(t *testing.T) {
-	for name, line := range map[string]string{
-		"nonzero status": jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":3}}`),
-		"node error":     jsonl(`{"request_id":2,"node":{"id":1},"error":{"type":"FileNotFoundError","message":"boom"}}`),
-	} {
-		t.Run(name, func(t *testing.T) {
-			s := &fakeSession{lines: []string{ack(), line}}
-			reporter := newRecordingReporter()
-			err := Execute(s, stringGraph("a"), reporter)
-			if !errors.Is(err, ErrNodeFailed) {
-				t.Fatalf("err = %v, want ErrNodeFailed", err)
-			}
-			if len(reporter.state.calls) != 1 {
-				t.Fatalf("Reporter called %d times, want 1 before failing", len(reporter.state.calls))
-			}
-			if reporter.state.calls[0].raw != line {
-				t.Fatalf("reported raw = %q, want the failing line", reporter.state.calls[0].raw)
-			}
-		})
-	}
+func TestExecuteReportsFailingNode(t *testing.T) {
+	t.Run("nonzero status is a domain failure", func(t *testing.T) {
+		line := jsonl(`{"request_id":2,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":3}}`)
+		s := &fakeSession{lines: []string{ack(), line}}
+		reporter := newRecordingReporter()
+		err := Execute(s, stringGraph("a"), reporter)
+		if !errors.Is(err, ErrNodeFailed) {
+			t.Fatalf("err = %v, want ErrNodeFailed", err)
+		}
+		if len(reporter.state.calls) != 1 || reporter.state.calls[0].outcome.Status != statusFailed {
+			t.Fatalf("reporter calls = %+v, want one failed outcome", reporter.state.calls)
+		}
+	})
+
+	t.Run("operator error is an execution error", func(t *testing.T) {
+		line := jsonl(`{"request_id":2,"node":{"id":1},"error":{"type":"FileNotFoundError","message":"boom"}}`)
+		s := &fakeSession{lines: []string{ack(), line}}
+		reporter := newRecordingReporter()
+		err := Execute(s, stringGraph("a"), reporter)
+		if err == nil || errors.Is(err, ErrNodeFailed) {
+			t.Fatalf("err = %v, want a printed operator error", err)
+		}
+		if !strings.Contains(err.Error(), "FileNotFoundError") {
+			t.Fatalf("err = %v, want the operator type", err)
+		}
+		if len(reporter.state.calls) != 1 || reporter.state.calls[0].outcome.Error == nil {
+			t.Fatalf("reporter calls = %+v, want one failed outcome with an error envelope", reporter.state.calls)
+		}
+	})
 }
 
 func TestExecuteStopsAfterNonzeroStatus(t *testing.T) {
@@ -273,8 +289,8 @@ func TestExecuteNilReporterFallsBack(t *testing.T) {
 	if err := Execute(s, stringGraph("a"), nil); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	if buf.String() != line {
-		t.Fatalf("fallback output = %q, want %q", buf.String(), line)
+	if !strings.Contains(buf.String(), `"status":"ok"`) {
+		t.Fatalf("fallback output = %q, want a structured ok outcome", buf.String())
 	}
 }
 
@@ -300,8 +316,8 @@ func TestExecuteRejectsMalformedResponse(t *testing.T) {
 	if err == nil || errors.Is(err, ErrNodeFailed) {
 		t.Fatalf("err = %v, want a protocol error", err)
 	}
-	if len(reporter.state.calls) != 0 {
-		t.Fatalf("Reporter called for a malformed response")
+	if len(reporter.state.calls) != 1 || reporter.state.calls[0].outcome.Status != statusFailed {
+		t.Fatalf("reporter calls = %+v, want one failed outcome", reporter.state.calls)
 	}
 }
 
@@ -315,8 +331,8 @@ func TestExecuteRejectsMismatchedRequestID(t *testing.T) {
 	if err == nil || errors.Is(err, ErrNodeFailed) {
 		t.Fatalf("err = %v, want a correlation error", err)
 	}
-	if len(reporter.state.calls) != 0 {
-		t.Fatalf("Reporter called for a mismatched response")
+	if len(reporter.state.calls) != 1 || reporter.state.calls[0].outcome.Status != statusFailed {
+		t.Fatalf("reporter calls = %+v, want one failed outcome", reporter.state.calls)
 	}
 }
 
@@ -329,8 +345,8 @@ func TestExecuteInstallError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SyntaxError") {
 		t.Fatalf("err = %v, want an install SyntaxError", err)
 	}
-	if len(reporter.state.calls) != 0 {
-		t.Fatalf("Reporter called for an install error")
+	if len(reporter.state.calls) != 1 || reporter.state.calls[0].outcome.Status != statusFailed {
+		t.Fatalf("reporter calls = %+v, want one failed outcome", reporter.state.calls)
 	}
 	if len(s.sent) != 1 {
 		t.Fatalf("sent %d requests, want only the install eval", len(s.sent))
@@ -361,8 +377,8 @@ func TestExecuteUnregisteredOpSendsNoNodeRequest(t *testing.T) {
 	if len(s.sent) != 0 {
 		t.Fatalf("sent %d requests, want 0 (dispatch failed before bootstrap)", len(s.sent))
 	}
-	if len(reporter.state.calls) != 0 {
-		t.Fatalf("Reporter called for an unregistered op")
+	if len(reporter.state.calls) != 1 || reporter.state.calls[0].outcome.Status != statusFailed {
+		t.Fatalf("reporter calls = %+v, want one failed outcome", reporter.state.calls)
 	}
 }
 
@@ -391,20 +407,17 @@ func TestExecuteCustomGoOp(t *testing.T) {
 	if got := s.sent[0].Request[0]; got != "custom-wire" {
 		t.Fatalf("wire op = %v, want custom-wire", got)
 	}
-	if out.String() != line {
-		t.Fatalf("output = %q, want the custom node line", out.String())
+	if !strings.Contains(out.String(), `"node":{"id":1},"status":"ok"`) {
+		t.Fatalf("output = %q, want a structured ok outcome", out.String())
 	}
 
-	// A failing RPC from a Go-registered op must still surface ErrNodeFailed.
-	failLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":2}}`)
-	failSession := &fakeSession{lines: []string{failLine}}
-	var failOut bytes.Buffer
-	err := Execute(failSession, g, NewJSONLReporter(&failOut))
-	if !errors.Is(err, ErrNodeFailed) {
-		t.Fatalf("Execute on failing custom Go op = %v, want ErrNodeFailed", err)
-	}
-	if failOut.String() != failLine {
-		t.Fatalf("failing custom output = %q, want %q", failOut.String(), failLine)
+	// A custom op that ignores a nonzero result status succeeds: the status is
+	// ordinary operator data, not an engine-level failure.
+	statusLine := jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"bad","status":2}}`)
+	statusSession := &fakeSession{lines: []string{statusLine}}
+	var statusOut bytes.Buffer
+	if err := Execute(statusSession, g, NewJSONLReporter(&statusOut)); err != nil {
+		t.Fatalf("Execute with nonzero operator status = %v, want success", err)
 	}
 }
 
@@ -599,37 +612,44 @@ func TestEnsurePythonOpInstallsOnce(t *testing.T) {
 	if s.sent[0].RequestID != 1 {
 		t.Fatalf("install request_id = %d, want 1", s.sent[0].RequestID)
 	}
-	if len(reporter.state.calls) != 0 {
-		t.Fatalf("Reporter saw %d install acks, want 0", len(reporter.state.calls))
+	// The install ack is internal; only the two node outcomes are reported.
+	if len(reporter.state.calls) != 2 {
+		t.Fatalf("Reporter saw %d calls, want 2 node outcomes", len(reporter.state.calls))
+	}
+	for _, call := range reporter.state.calls {
+		if call.outcome.Error != nil {
+			t.Fatalf("node %d reported an install error: %+v", call.nodeID, call.outcome.Error)
+		}
 	}
 }
 
-// TestReporterTargetAttribution verifies raw JSONL splicing and result records.
+// TestReporterTargetAttribution verifies structured outcome attribution and
+// keyword-to-string projection.
 func TestReporterTargetAttribution(t *testing.T) {
 	target := &protocol.NodeRef{ID: 7, Name: "vm"}
 
-	t.Run("node response spliced", func(t *testing.T) {
+	t.Run("target attributed", func(t *testing.T) {
 		var buf bytes.Buffer
 		rep := NewJSONLReporter(&buf).WithTarget(target)
-		raw := []byte(`{"request_id":2,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n")
-		if err := rep.NodeResponse(&graph.Node{ID: 2}, protocol.Response{}, raw); err != nil {
+		res := vm.NewPersistentMap([]vm.Value{vm.Keyword("stdout"), vm.String("a<b"), vm.Keyword("status"), vm.MakeInt(0)})
+		if err := rep.NodeOutcome(&graph.Node{ID: 2}, NodeOutcome{Status: "ok", Result: res}); err != nil {
 			t.Fatal(err)
 		}
-		want := `{"target":{"id":7,"name":"vm"},"request_id":2,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n"
+		want := `{"target":{"id":7,"name":"vm"},"node":{"id":2},"status":"ok","result":{"status":0,"stdout":"a<b"}}` + "\n"
 		if buf.String() != want {
 			t.Fatalf("output = %q, want %q", buf.String(), want)
 		}
 	})
 
-	t.Run("top-level response unchanged", func(t *testing.T) {
+	t.Run("without target", func(t *testing.T) {
 		var buf bytes.Buffer
-		rep := NewJSONLReporter(&buf)
-		raw := []byte(`{"request_id":2,"node":{"id":2},"result":{"stdout":"a<b","stderr":"","status":0}}` + "\n")
-		if err := rep.NodeResponse(&graph.Node{ID: 2}, protocol.Response{}, raw); err != nil {
+		res := vm.NewPersistentMap([]vm.Value{vm.Keyword("a"), vm.String("<b>")})
+		if err := NewJSONLReporter(&buf).NodeOutcome(&graph.Node{ID: 3}, NodeOutcome{Status: "ok", Result: res}); err != nil {
 			t.Fatal(err)
 		}
-		if buf.String() != string(raw) {
-			t.Fatalf("output = %q, want unchanged %q", buf.String(), raw)
+		want := `{"node":{"id":3},"status":"ok","result":{"a":"<b>"}}` + "\n"
+		if buf.String() != want {
+			t.Fatalf("output = %q, want %q", buf.String(), want)
 		}
 	})
 
@@ -637,36 +657,23 @@ func TestReporterTargetAttribution(t *testing.T) {
 		var buf bytes.Buffer
 		inner := &protocol.NodeRef{ID: 9}
 		rep := NewJSONLReporter(&buf).WithTarget(target).WithTarget(inner)
-		raw := []byte(`{"request_id":2,"node":{"id":2},"result":{}}` + "\n")
-		if err := rep.NodeResponse(&graph.Node{ID: 2}, protocol.Response{}, raw); err != nil {
+		if err := rep.NodeOutcome(&graph.Node{ID: 2}, NodeOutcome{Status: "ok"}); err != nil {
 			t.Fatal(err)
 		}
-		want := `{"target":{"id":9},"request_id":2,"node":{"id":2},"result":{}}` + "\n"
+		want := `{"target":{"id":9},"node":{"id":2},"status":"ok"}` + "\n"
 		if buf.String() != want {
 			t.Fatalf("output = %q, want %q", buf.String(), want)
 		}
 	})
 
-	t.Run("node result records", func(t *testing.T) {
+	t.Run("failure envelope", func(t *testing.T) {
 		var buf bytes.Buffer
-		if err := NewJSONLReporter(&buf).WithTarget(target).NodeResult(&graph.Node{ID: 3, Name: "r"}, map[string]any{"status": 0}); err != nil {
+		err := NewJSONLReporter(&buf).NodeOutcome(&graph.Node{ID: 3, Name: "r"}, NodeOutcome{Status: "failed", Error: &NodeError{Type: "NodeStatusFailed", Message: "boom"}})
+		if err != nil {
 			t.Fatal(err)
 		}
-		got := strings.TrimSpace(buf.String())
-		want := `{"target":{"id":7,"name":"vm"},"node":{"id":3,"name":"r"},"result":{"status":0}}`
-		if got != want {
-			t.Fatalf("result = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("node result without target", func(t *testing.T) {
-		var buf bytes.Buffer
-		if err := NewJSONLReporter(&buf).NodeResult(&graph.Node{ID: 3}, map[string]any{"a": "<b>"}); err != nil {
-			t.Fatal(err)
-		}
-		got := strings.TrimSpace(buf.String())
-		want := `{"node":{"id":3},"result":{"a":"<b>"}}`
-		if got != want {
+		want := `{"node":{"id":3,"name":"r"},"status":"failed","error":{"type":"NodeStatusFailed","message":"boom"}}`
+		if got := strings.TrimSpace(buf.String()); got != want {
 			t.Fatalf("result = %q, want %q", got, want)
 		}
 	})
@@ -706,8 +713,8 @@ func TestExecuteWithCleanup(t *testing.T) {
 		if err := Execute(s, cleanupGraph(t, body, cleanup), NewJSONLReporter(&out)); err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
-		if got := strings.Count(out.String(), "\n"); got != 2 {
-			t.Fatalf("reported %d lines, want body + cleanup", got)
+		if got := strings.Count(out.String(), "\n"); got != 3 {
+			t.Fatalf("reported %d lines, want body + cleanup + container", got)
 		}
 	})
 
@@ -718,8 +725,8 @@ func TestExecuteWithCleanup(t *testing.T) {
 		if !errors.Is(err, ErrNodeFailed) {
 			t.Fatalf("err = %v, want ErrNodeFailed", err)
 		}
-		if got := strings.Count(out.String(), "\n"); got != 2 {
-			t.Fatalf("reported %d lines, want body + cleanup", got)
+		if got := strings.Count(out.String(), "\n"); got != 3 {
+			t.Fatalf("reported %d lines, want body + cleanup + container", got)
 		}
 	})
 
@@ -805,8 +812,8 @@ func TestExecuteRunTargets(t *testing.T) {
 		if !targetSession.closed {
 			t.Fatal("target session was not closed")
 		}
-		// The inner response is attributed to the target node (id 1).
-		attributed := `{"target":{"id":1},"request_id":2,"node":{"id":1},"result":{"stdout":"now\n","stderr":"","status":0}}`
+		// The inner outcome is attributed to the target node (id 1).
+		attributed := `{"target":{"id":1},"node":{"id":1},"status":"ok","result":{"status":0,"stderr":"","stdout":"now\n"}}`
 		if !strings.Contains(out.String(), attributed) {
 			t.Fatalf("output = %q, want it to contain %q", out.String(), attributed)
 		}
@@ -1001,13 +1008,22 @@ func failLine() string {
 	return jsonl(`{"request_id":1,"node":{"id":1},"result":{"stdout":"","stderr":"","status":1}}`)
 }
 
+// statusFailOp returns a node op that sets a domain :status :failed outcome.
+func statusFailOp(t *testing.T) (*vm.Var, func()) {
+	t.Helper()
+	return nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
+		data := vm.NewPersistentMap([]vm.Value{
+			vm.Keyword("status"), vm.Keyword("failed"),
+			vm.Keyword("result"), vm.NewPersistentMap([]vm.Value{vm.Keyword("message"), vm.String("boom")}),
+		})
+		return nil, ctx.SetNodeData(node, data)
+	})
+}
+
 func TestRunParallelAllNodeFailuresReturnSentinel(t *testing.T) {
-	op, cleanup := rpcFailOp(t)
+	op, cleanup := statusFailOp(t)
 	defer cleanup()
-	open := func() (Session, error) {
-		return &fakeSession{lines: []string{failLine()}}, nil
-	}
-	ctx := newExecContext(open, nil, NewJSONLReporter(io.Discard))
+	ctx := newExecContext(nil, nil, NewJSONLReporter(io.Discard))
 	reportNode := graph.New().Add(op)
 	_, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(op), opBranch(op)})
 	if err != core.ErrNodeFailed {
@@ -1016,7 +1032,7 @@ func TestRunParallelAllNodeFailuresReturnSentinel(t *testing.T) {
 }
 
 func TestRunParallelMixedFailureJoinsNonNodeErrors(t *testing.T) {
-	failOp, unregFail := rpcFailOp(t)
+	failOp, unregFail := statusFailOp(t)
 	defer unregFail()
 	plainOp, unregPlain := nativeOp(t, func(core.ExecContext, *graph.Node) (vm.Value, error) {
 		return nil, errors.New("boom")
@@ -1189,10 +1205,7 @@ func TestRunParallelSerializesReporter(t *testing.T) {
 		t.Fatalf("RunParallel: %v", err)
 	}
 	if got := len(rep.state.calls); got != branches {
-		t.Fatalf("reporter saw %d node responses, want %d", got, branches)
-	}
-	if got := len(rep.state.results); got != 1 {
-		t.Fatalf("reporter saw %d result records, want 1 parallel summary", got)
+		t.Fatalf("reporter saw %d node outcomes, want %d", got, branches)
 	}
 }
 
@@ -1250,27 +1263,21 @@ func TestExecuteRunParallelOpensTargetSessionsPerBranch(t *testing.T) {
 	}
 }
 
-func TestRunParallelReportsSummary(t *testing.T) {
-	op, cleanup := rpcFailOp(t)
+func TestRunParallelReportsBranchOutcomes(t *testing.T) {
+	op, cleanup := statusFailOp(t)
 	defer cleanup()
-	open := func() (Session, error) {
-		return &fakeSession{lines: []string{failLine()}}, nil
-	}
 	rep := newRecordingReporter()
-	ctx := newExecContext(open, nil, rep)
+	ctx := newExecContext(nil, nil, rep)
 	reportNode := graph.New().Add(op)
-	if _, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(op)}); err == nil {
+	outcomes, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(op)})
+	if err == nil {
 		t.Fatal("expected an error")
 	}
-	if len(rep.state.results) != 1 {
-		t.Fatalf("got %d results, want 1 summary", len(rep.state.results))
+	if len(outcomes) != 1 || outcomes[0].Status != statusFailed {
+		t.Fatalf("outcomes = %+v, want one failed branch", outcomes)
 	}
-	summary, ok := rep.state.results[0].result.(map[string]any)
-	if !ok {
-		t.Fatalf("summary = %T, want a map", rep.state.results[0].result)
-	}
-	if summary["status"] != 1 {
-		t.Fatalf("summary status = %v, want 1", summary["status"])
+	if len(rep.state.calls) != 1 || rep.state.calls[0].outcome.Status != statusFailed {
+		t.Fatalf("reporter calls = %+v, want one failed node outcome", rep.state.calls)
 	}
 }
 
@@ -1292,8 +1299,11 @@ func TestExecuteRunTargetsIsolatesNodeState(t *testing.T) {
 			}
 		}
 		n++
-		ctx.SetNodeData(node, vm.NewPersistentMap([]vm.Value{vm.Keyword("n"), vm.MakeInt(int(n))}))
-		return nil, ctx.ReportNode(node, map[string]any{"n": n})
+		data := vm.NewPersistentMap([]vm.Value{
+			vm.Keyword("n"), vm.MakeInt(int(n)),
+			vm.Keyword("result"), vm.NewPersistentMap([]vm.Value{vm.Keyword("n"), vm.MakeInt(int(n))}),
+		})
+		return nil, ctx.SetNodeData(node, data)
 	})
 	defer unregisterCounter()
 
@@ -1311,13 +1321,13 @@ func TestExecuteRunTargetsIsolatesNodeState(t *testing.T) {
 	}
 
 	var perTarget []int64
-	for _, call := range rep.state.results {
+	for _, call := range rep.state.calls {
 		if call.target == nil {
 			continue
 		}
-		if m, ok := call.result.(map[string]any); ok {
-			if n, ok := m["n"].(int64); ok {
-				perTarget = append(perTarget, n)
+		if m, ok := call.outcome.Result.(*vm.PersistentMap); ok && m != nil {
+			if n, ok := m.ValueAt(vm.Keyword("n")).(vm.Int); ok {
+				perTarget = append(perTarget, int64(n))
 			}
 		}
 	}

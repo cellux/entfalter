@@ -283,24 +283,24 @@ func TestDecodeValue(t *testing.T) {
 	if !ok {
 		t.Fatalf("DecodeValue = %T, want *vm.PersistentMap", decoded)
 	}
-	if got := m.ValueAt(vm.String("s")); got != vm.Value(vm.String("x")) {
+	if got := m.ValueAt(vm.Keyword("s")); got != vm.Value(vm.String("x")) {
 		t.Errorf("s = %v", got)
 	}
-	if got := m.ValueAt(vm.String("i")); got != vm.Value(vm.MakeInt(42)) {
+	if got := m.ValueAt(vm.Keyword("i")); got != vm.Value(vm.MakeInt(42)) {
 		t.Errorf("i = %v (%T)", got, got)
 	}
-	if got := m.ValueAt(vm.String("f")); got != vm.Value(vm.Float(3.5)) {
+	if got := m.ValueAt(vm.Keyword("f")); got != vm.Value(vm.Float(3.5)) {
 		t.Errorf("f = %v", got)
 	}
-	if got := m.ValueAt(vm.String("b")); got != vm.TRUE {
+	if got := m.ValueAt(vm.Keyword("b")); got != vm.TRUE {
 		t.Errorf("b = %v", got)
 	}
-	if got := m.ValueAt(vm.String("n")); got != vm.NIL {
+	if got := m.ValueAt(vm.Keyword("n")); got != vm.NIL {
 		t.Errorf("n = %v", got)
 	}
-	vec, ok := m.ValueAt(vm.String("vec")).(vm.ArrayVector)
+	vec, ok := m.ValueAt(vm.Keyword("vec")).(vm.ArrayVector)
 	if !ok {
-		t.Fatalf("vec = %T, want vm.ArrayVector", m.ValueAt(vm.String("vec")))
+		t.Fatalf("vec = %T, want vm.ArrayVector", m.ValueAt(vm.Keyword("vec")))
 	}
 	if len(vec) != 2 || vec[0] != vm.Value(vm.MakeInt(1)) || vec[1] != vm.Value(vm.String("two")) {
 		t.Errorf("vec = %v", vec)

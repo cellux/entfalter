@@ -31,6 +31,11 @@ var ErrNodeFailed = core.ErrNodeFailed
 // internal/core, so errors.Is is compatible across both packages.
 var ErrDeferredBoundaryValue = core.ErrDeferredBoundaryValue
 
+// ErrTestFailed signals that a test suite completed with failures. The suite
+// summary was already reported, so main exits nonzero without printing a
+// second generic error.
+var ErrTestFailed = core.ErrTestFailed
+
 // Session is the subset of an executor session used by the engine. It is an
 // interface so the protocol logic can be exercised without a live transport.
 type Session interface {
@@ -43,17 +48,34 @@ type Session interface {
 // host-independent: SSH, local, and future Docker sessions all implement it.
 type SessionFactory func() (Session, error)
 
-// Reporter receives each validated node response as the graph executes. It is
-// deliberately narrower than the transport: CLI, load, bootstrap, and close
-// failures stay Go errors printed by main, while everything a node reports
-// about itself flows through here.
+// NodeError is the Ent-facing error envelope reported for a failed node. It
+// is projected to the keys :type, :message, and optional :details at the Ent
+// boundary.
+type NodeError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Details any    `json:"details,omitempty"`
+}
+
+// NodeOutcome is the structured post-execution outcome of one node. Status is
+// the framework status "ok" or "failed"; Result is the node's :result body;
+// Error is set for execution errors and for promoted domain failures.
+type NodeOutcome struct {
+	Status string
+	Result any
+	Error  *NodeError
+}
+
+// Reporter receives one structured post-execution outcome per executed node.
+// It is deliberately narrower than the transport: CLI, load, bootstrap, and
+// close failures stay Go errors printed by main, while everything a node
+// reports about itself flows through here. Raw executor responses are internal
+// protocol details and are never exposed.
 type Reporter interface {
-	// NodeResponse is called once per node response before the engine decides
-	// whether to fail fast. Returning an error aborts execution immediately.
-	NodeResponse(node *graph.Node, resp protocol.Response, raw []byte) error
-	// NodeResult reports a controller-side command result (for example the
-	// completion record emitted by run).
-	NodeResult(node *graph.Node, result any) error
+	// NodeOutcome is called once per node after its handler completes, before
+	// the engine decides whether to fail fast. Returning an error aborts
+	// execution immediately.
+	NodeOutcome(node *graph.Node, outcome NodeOutcome) error
 	// WithTarget returns a Reporter that attributes everything it reports to
 	// target. A nested WithTarget replaces the current target.
 	WithTarget(target *protocol.NodeRef) Reporter
@@ -90,40 +112,31 @@ func (r jsonlReporter) WithTarget(target *protocol.NodeRef) Reporter {
 	return jsonlReporter{w: r.w, target: target, mu: r.mu}
 }
 
-func (r jsonlReporter) NodeResponse(_ *graph.Node, _ protocol.Response, raw []byte) error {
-	if r.mu != nil {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-	}
-	out := raw
-	if r.target != nil {
-		spliced, err := spliceTarget(raw, r.target)
-		if err != nil {
-			return err
-		}
-		out = spliced
-	}
-	if _, err := r.w.Write(out); err != nil {
-		return fmt.Errorf("writing response: %w", err)
-	}
-	return nil
-}
-
-// resultRecord is the stable field order for a controller-side result line.
-type resultRecord struct {
+// outcomeRecord is the stable field order for a structured outcome line.
+type outcomeRecord struct {
 	Target *protocol.NodeRef `json:"target,omitempty"`
 	Node   *protocol.NodeRef `json:"node"`
-	Result any               `json:"result"`
+	Status string            `json:"status"`
+	Result any               `json:"result,omitempty"`
+	Error  *NodeError        `json:"error,omitempty"`
 }
 
-func (r jsonlReporter) NodeResult(node *graph.Node, result any) error {
+func (r jsonlReporter) NodeOutcome(node *graph.Node, outcome NodeOutcome) error {
 	if r.mu != nil {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 	}
-	rec := resultRecord{
+	rec := outcomeRecord{
 		Node:   &protocol.NodeRef{ID: node.ID, Name: node.Name},
-		Result: result,
+		Status: outcome.Status,
+		Error:  outcome.Error,
+	}
+	if outcome.Result != nil {
+		projected, err := ProjectValue(outcome.Result)
+		if err != nil {
+			return fmt.Errorf("projecting node %d result: %w", node.ID, err)
+		}
+		rec.Result = projected
 	}
 	if r.target != nil {
 		rec.Target = r.target
@@ -132,10 +145,10 @@ func (r jsonlReporter) NodeResult(node *graph.Node, result any) error {
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(rec); err != nil {
-		return fmt.Errorf("encoding node result: %w", err)
+		return fmt.Errorf("encoding node outcome: %w", err)
 	}
 	if _, err := r.w.Write(buf.Bytes()); err != nil {
-		return fmt.Errorf("writing result: %w", err)
+		return fmt.Errorf("writing outcome: %w", err)
 	}
 	return nil
 }
@@ -157,57 +170,16 @@ func newLockedReporter(r Reporter) Reporter {
 	return &lockedReporter{inner: r, mu: &sync.Mutex{}}
 }
 
-func (r *lockedReporter) NodeResponse(node *graph.Node, resp protocol.Response, raw []byte) error {
+func (r *lockedReporter) NodeOutcome(node *graph.Node, outcome NodeOutcome) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.inner.NodeResponse(node, resp, raw)
-}
-
-func (r *lockedReporter) NodeResult(node *graph.Node, result any) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.inner.NodeResult(node, result)
+	return r.inner.NodeOutcome(node, outcome)
 }
 
 func (r *lockedReporter) WithTarget(target *protocol.NodeRef) Reporter {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return &lockedReporter{inner: r.inner.WithTarget(target), mu: r.mu}
-}
-
-// spliceTarget inserts `"target":<json>,` immediately after the leading `{` of
-// a JSONL object, preserving every original byte after that point. The target
-// object is marshaled with HTML escaping disabled.
-func spliceTarget(raw []byte, target *protocol.NodeRef) ([]byte, error) {
-	body := raw
-	hadNewline := false
-	if len(body) > 0 && body[len(body)-1] == '\n' {
-		hadNewline = true
-		body = body[:len(body)-1]
-	}
-	open := bytes.IndexByte(body, '{')
-	if open < 0 {
-		return nil, fmt.Errorf("cannot attribute a non-object response to a target: %q", strings.TrimSpace(string(raw)))
-	}
-
-	var tb bytes.Buffer
-	enc := json.NewEncoder(&tb)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(target); err != nil {
-		return nil, fmt.Errorf("encoding target: %w", err)
-	}
-	targetJSON := bytes.TrimRight(tb.Bytes(), "\n")
-
-	out := make([]byte, 0, len(body)+len(targetJSON)+10)
-	out = append(out, body[:open+1]...)
-	out = append(out, `"target":`...)
-	out = append(out, targetJSON...)
-	out = append(out, ',')
-	out = append(out, body[open+1:]...)
-	if hadNewline {
-		out = append(out, '\n')
-	}
-	return out, nil
 }
 
 // Run lazily opens a session via open and executes the graph in order. The
@@ -269,19 +241,149 @@ type execContext struct {
 	// before the parallel node. Writes always go to the branch-local maps.
 	parentTargets   map[*graph.Node]core.Target
 	parentNodeState map[*graph.Node]*vm.PersistentMap
+	// permissive disables promotion of a domain :status :failed to an execution
+	// error. test-suite enables it for its cases (and everything they nest), so
+	// failed checks and intentional nonzero commands stay inspectable.
+	permissive bool
 }
 
-// run dispatches each node through ent.core/run-node strictly one at a time.
+// run dispatches each node through ent.core/run-node strictly one at a time and
+// reports each node's structured outcome.
 func (c *execContext) run(g *graph.Graph) error {
 	if g == nil {
 		return fmt.Errorf("engine: graph is nil")
 	}
 	for _, node := range g.Nodes() {
-		if err := core.RunNode(c, node); err != nil {
+		if err := c.execNode(node); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// execNode runs one node, captures its framework status and result body, and
+// reports one structured outcome. A domain :status :failed is promoted to a
+// NodeStatusFailed error (wrapped with ErrNodeFailed) under ordinary execution
+// but only reported under permissive execution. An execution error is reported
+// with a NodeExecutionError envelope. Either way, the outcome is reported once
+// after the handler completes.
+func (c *execContext) execNode(node *graph.Node) error {
+	runErr := core.RunNode(c, node)
+	data, _ := c.LookupNodeData(node)
+	result := nodeResult(data)
+
+	if runErr != nil {
+		repErr := c.reporter.NodeOutcome(node, NodeOutcome{Status: statusFailed, Error: classifyError(runErr)})
+		if repErr != nil {
+			return repErr
+		}
+		// Preserve the original error. A promoted domain failure already wraps
+		// ErrNodeFailed (so main stays quiet); a transport/protocol/operator
+		// error does not (so main prints a concise diagnostic).
+		return runErr
+	}
+
+	if nodeStatus(data) == statusFailed {
+		nodeErr := &NodeError{Type: "NodeStatusFailed", Message: statusMessage(result), Details: statusDetails(result)}
+		if c.permissive {
+			// A permissive domain failure is data, not an execution error: keep
+			// the status and result inspectable without an error envelope.
+			return c.reporter.NodeOutcome(node, NodeOutcome{Status: statusFailed, Result: result})
+		}
+		repErr := c.reporter.NodeOutcome(node, NodeOutcome{Status: statusFailed, Result: result, Error: nodeErr})
+		if repErr != nil {
+			return repErr
+		}
+		if core.IsTestSuiteNode(node) {
+			// The suite summary is already reported; return the dedicated
+			// sentinel so main exits nonzero without a second error.
+			return ErrTestFailed
+		}
+		promoted := &core.NodeStatusFailed{NodeID: node.ID, Message: nodeErr.Message, Details: nodeErr.Details}
+		return fmt.Errorf("%w: %w", ErrNodeFailed, promoted)
+	}
+
+	if repErr := c.reporter.NodeOutcome(node, NodeOutcome{Status: statusOK, Result: result}); repErr != nil {
+		return repErr
+	}
+	return nil
+}
+
+// childContext constructs a sibling execution context sharing this context's
+// open factory and reporter but with fresh per-run state, inheriting this
+// context's read-only target/node-data snapshots and permissive mode.
+func (c *execContext) childContext(open SessionFactory, reporter Reporter) *execContext {
+	child := newExecContext(open, nil, reporter)
+	child.permissive = c.permissive
+	return child
+}
+
+const (
+	statusOK     = "ok"
+	statusFailed = "failed"
+)
+
+// nodeStatus reads the reserved :status field of a node's runtime snapshot,
+// defaulting to "ok" when absent.
+func nodeStatus(data *vm.PersistentMap) string {
+	if data == nil {
+		return statusOK
+	}
+	if kw, ok := data.ValueAt(vm.Keyword("status")).(vm.Keyword); ok && kw == vm.Keyword(statusFailed) {
+		return statusFailed
+	}
+	return statusOK
+}
+
+// nodeResult reads the node's :result body, if present.
+func nodeResult(data *vm.PersistentMap) any {
+	if data == nil {
+		return nil
+	}
+	val := data.ValueAt(vm.Keyword("result"))
+	if val == nil || val == vm.NIL {
+		return nil
+	}
+	return val
+}
+
+// statusMessage extracts a human-readable message from a failed node's result
+// body, preferring a string :message field.
+func statusMessage(result any) string {
+	if data, ok := result.(*vm.PersistentMap); ok && data != nil {
+		if msg, ok := data.ValueAt(vm.Keyword("message")).(vm.String); ok {
+			return string(msg)
+		}
+	}
+	return "node reported :status :failed"
+}
+
+// statusDetails extracts an optional :details field from a failed node's result
+// body.
+func statusDetails(result any) any {
+	if data, ok := result.(*vm.PersistentMap); ok && data != nil {
+		if details := data.ValueAt(vm.Keyword("details")); details != nil && details != vm.NIL {
+			return details
+		}
+	}
+	return nil
+}
+
+// classifyError renders a Go execution error as its Ent-facing envelope. The
+// reporter projects it to :type/:message/:details.
+func classifyError(err error) *NodeError {
+	if err == nil {
+		return nil
+	}
+	var statusErr *core.NodeStatusFailed
+	if errors.As(err, &statusErr) {
+		return &NodeError{Type: "NodeStatusFailed", Message: statusErr.Message, Details: statusErr.Details}
+	}
+	var execErr *NodeExecutionError
+	if errors.As(err, &execErr) {
+		return &NodeError{Type: execErr.Type, Message: execErr.Message}
+	}
+	return &NodeError{Type: "NodeExecutionError", Message: err.Error()}
 }
 
 // ensureSession opens the session at most once. It does not happen until a
@@ -341,14 +443,11 @@ func (c *execContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Valu
 	if resp.Error == nil && resp.Result == nil {
 		return vm.NIL, fmt.Errorf("node %d response has neither result nor error", node.ID)
 	}
-	if err := c.reporter.NodeResponse(node, resp, line); err != nil {
-		return vm.NIL, fmt.Errorf("reporting node %d response: %w", node.ID, err)
-	}
+	// Operator-specific result statuses (for example a nonzero process exit)
+	// are ordinary data; the node's own handler decides whether they are a
+	// domain failure. Only a top-level server error is an execution error.
 	if resp.Error != nil {
-		return vm.NIL, ErrNodeFailed
-	}
-	if status, ok := protocol.ResponseStatus(resp); ok && status != 0 {
-		return vm.NIL, ErrNodeFailed
+		return vm.NIL, &NodeExecutionError{Type: resp.Error.Type, Message: resp.Error.Message}
 	}
 	val, err := protocol.DecodeValue(resp.Result)
 	if err != nil {
@@ -356,6 +455,28 @@ func (c *execContext) RPC(node *graph.Node, op string, args []vm.Value) (vm.Valu
 	}
 	return val, nil
 }
+
+// NodeExecutionError is the Go error returned when a transport, protocol, or
+// operator execution fails. It carries the error type and message that the
+// reporter projects into the Ent-facing :type/:message envelope.
+type NodeExecutionError struct {
+	Type    string
+	Message string
+
+	Err error
+}
+
+func (e *NodeExecutionError) Error() string {
+	if e.Type != "" {
+		return e.Type + ": " + e.Message
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return e.Message
+}
+
+func (e *NodeExecutionError) Unwrap() error { return e.Err }
 
 // HasPythonOp reports whether name was already installed in this session, so
 // py-rpc can skip transpilation and re-installation entirely.
@@ -396,11 +517,6 @@ func (c *execContext) EnsurePythonOp(name, source string) error {
 	return nil
 }
 
-// ReportNode reports a controller-side result attributed to node.
-func (c *execContext) ReportNode(node *graph.Node, result any) error {
-	return c.reporter.NodeResult(node, result)
-}
-
 // RunSubGraph executes each node of subGraph against this same context,
 // reusing its session, installed operators, request counter, targets, and
 // reporter.
@@ -408,12 +524,7 @@ func (c *execContext) RunSubGraph(subGraph *graph.Graph) error {
 	if subGraph == nil {
 		return fmt.Errorf("engine: sub-graph is nil")
 	}
-	for _, node := range subGraph.Nodes() {
-		if err := core.RunNode(c, node); err != nil {
-			return err
-		}
-	}
-	return nil
+	return c.run(subGraph)
 }
 
 // RegisterTarget records the SSH target for a target node.
@@ -464,19 +575,46 @@ func (c *execContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool)
 }
 
 // RunOnTarget runs subGraph over SSH against one target, attributing every
-// inner response to the target node. The session is opened lazily on the first
-// inner RPC and closed afterwards.
+// inner outcome to the target node. The session is opened lazily on the first
+// inner RPC and closed afterwards. The child context inherits the current
+// permissive mode so suite cases see domain failures on a target too.
 func (c *execContext) RunOnTarget(targetNode *graph.Node, target core.Target, subGraph *graph.Graph) error {
-	child := c.reporter.WithTarget(&protocol.NodeRef{ID: targetNode.ID, Name: targetNode.Name})
-	factory := func() (Session, error) { return openTargetSession(target) }
-	return Run(factory, subGraph, child)
+	targetReporter := c.reporter.WithTarget(&protocol.NodeRef{ID: targetNode.ID, Name: targetNode.Name})
+	child := c.childContext(func() (Session, error) { return openTargetSession(target) }, targetReporter)
+	runErr := child.run(subGraph)
+	closeErr := child.close()
+	// Make the target run's node snapshots visible to later nodes so a
+	// downstream check can resolve a node executed on the target. The last
+	// target run wins when the same node runs against several targets.
+	for n, d := range child.nodeState {
+		c.nodeState[n] = d
+	}
+	for n, t := range child.targets {
+		c.targets[n] = t
+	}
+	if runErr != nil {
+		return runErr
+	}
+	return closeErr
 }
 
 // RunParallel executes every branch graph concurrently in an isolated child
 // context, waits for all branches to finish (so a sibling's with-cleanup always
-// runs), merges branch-local target and node-data writes back, reports a
-// deterministic summary, and applies the parallel error-precedence rule.
+// runs), merges branch-local target and node-data writes back, and applies the
+// parallel error-precedence rule.
 func (c *execContext) RunParallel(node *graph.Node, branches []*graph.Graph) ([]core.BranchOutcome, error) {
+	return c.runBranchesParallel(node, branches, false)
+}
+
+// RunTestSuite runs every branch concurrently in permissive mode so domain
+// failures stay inspectable and never abort a sibling. It always waits for all
+// branches and cleanup, and returns the branch outcomes without the parallel
+// error-precedence rule.
+func (c *execContext) RunTestSuite(node *graph.Node, branches []*graph.Graph) ([]core.BranchOutcome, error) {
+	return c.runBranchesParallel(node, branches, true)
+}
+
+func (c *execContext) runBranchesParallel(node *graph.Node, branches []*graph.Graph, testSuite bool) ([]core.BranchOutcome, error) {
 	if len(branches) == 0 {
 		return nil, fmt.Errorf("engine: parallel requires at least one branch")
 	}
@@ -516,7 +654,10 @@ func (c *execContext) RunParallel(node *graph.Node, branches []*graph.Graph) ([]
 			if name == "" {
 				name = fmt.Sprintf("branch-%d", i)
 			}
-			child := newExecContext(c.open, nil, locked)
+			child := c.childContext(c.open, locked)
+			if testSuite {
+				child.permissive = true
+			}
 			child.parentTargets = snapTargets
 			child.parentNodeState = snapNodeState
 			runErr := child.run(branch)
@@ -537,51 +678,33 @@ func (c *execContext) RunParallel(node *graph.Node, branches []*graph.Graph) ([]
 
 	mergeParallelState(c, children)
 
-	summary := make([]map[string]any, len(outcomes))
-	overallStatus := 0
-	for i, o := range outcomes {
-		entry := map[string]any{"index": i, "name": o.Name, "status": o.Status}
-		// Exact sentinel check: a joined cleanup error that merely contains
-		// ErrNodeFailed still carries a real error worth reporting.
-		if o.Err != nil && o.Err != core.ErrNodeFailed {
-			entry["error"] = o.Err.Error()
-		}
-		summary[i] = entry
-		if o.Status != "ok" {
-			overallStatus = 1
-		}
-	}
-	if repErr := c.reporter.NodeResult(node, map[string]any{"branches": summary, "status": overallStatus}); repErr != nil {
-		return outcomes, repErr
+	if testSuite {
+		return outcomes, nil
 	}
 
-	var nonNodeErrs []error
+	// Node failures were already reported one outcome at a time. Surface the
+	// shared sentinel when every failure was an already-reported node outcome
+	// so main stays quiet; if any branch failed for a real infrastructure
+	// reason, return only those errors so main prints them.
+	var realErrs []error
 	failed := false
-	allNodeFailures := true
 	for _, o := range outcomes {
 		if o.Err == nil {
 			continue
 		}
 		failed = true
-		if o.Err == core.ErrNodeFailed {
+		if errors.Is(o.Err, ErrNodeFailed) {
 			continue
 		}
-		allNodeFailures = false
-		// Exact-sentinel check above means errors.Is is only reachable for a
-		// joined error that already emitted its failing line.
-		if errors.Is(o.Err, core.ErrNodeFailed) {
-			nonNodeErrs = append(nonNodeErrs, fmt.Errorf("parallel branch %q: %v", o.Name, o.Err))
-		} else {
-			nonNodeErrs = append(nonNodeErrs, fmt.Errorf("parallel branch %q: %w", o.Name, o.Err))
-		}
+		realErrs = append(realErrs, fmt.Errorf("parallel branch %q: %w", o.Name, o.Err))
 	}
-	if !failed {
-		return outcomes, nil
+	if len(realErrs) > 0 {
+		return outcomes, errors.Join(realErrs...)
 	}
-	if allNodeFailures {
-		return outcomes, core.ErrNodeFailed
+	if failed {
+		return outcomes, ErrNodeFailed
 	}
-	return outcomes, errors.Join(nonNodeErrs...)
+	return outcomes, nil
 }
 
 // mergeParallelState copies branch-local writes back into the parent context

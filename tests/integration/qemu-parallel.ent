@@ -1,0 +1,31 @@
+;; Boot two VMs concurrently, run the same graph against both targets, check
+;; each target's result, and tear both down.
+
+(let [image-env (os/getenv "ENT_QEMU_IMAGE")
+      base {:image (if (= "" image-env)
+                     "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
+                     image-env)
+            :cache-dir "../../.cache/images"
+            :state-dir "../../.cache/vms"}
+      cfg-a (assoc base :name "ent-ci-qemu-par-a")
+      cfg-b (assoc base :name "ent-ci-qemu-par-b")]
+  (parallel
+    (with-cleanup
+      (let [vm (qemu-vm cfg-a)
+            remote (graph (named :remote-a (exec "printf a-ok")))
+            runner (run vm remote)]
+        (check "VM A target run reports one target"
+          (= 1 (count (get (:result (resolve-node ctx runner)) :targets))))
+        (check "VM A target result"
+          (= "a-ok" (get (:result (resolve-node ctx remote)) :stdout))))
+      (qemu-vm (assoc cfg-a :state :absent)))
+
+    (with-cleanup
+      (let [vm (qemu-vm cfg-b)
+            remote (graph (named :remote-b (exec "printf b-ok")))
+            runner (run vm remote)]
+        (check "VM B target run reports one target"
+          (= 1 (count (get (:result (resolve-node ctx runner)) :targets))))
+        (check "VM B target result"
+          (= "b-ok" (get (:result (resolve-node ctx remote)) :stdout))))
+      (qemu-vm (assoc cfg-b :state :absent)))))

@@ -1,0 +1,32 @@
+;; Repeated qemu-vm use is idempotent; an intentional nonzero command is a
+;; normal domain failure verified with check; cleanup still removes the VM.
+
+(let [image-env (os/getenv "ENT_QEMU_IMAGE")
+      cfg {:name "ent-ci-qemu-idem"
+           :image (if (= "" image-env)
+                    "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
+                    image-env)
+           :cache-dir "../../.cache/images"
+           :state-dir "../../.cache/vms"}]
+  (let [vm1 (qemu-vm cfg)
+        vm2 (qemu-vm cfg)]
+
+    (check "a second :running call reuses the running VM"
+      (and (= false (get (:result (resolve-node ctx vm2)) :changed))
+           (= (get (:result (resolve-node ctx vm1)) :port)
+              (get (:result (resolve-node ctx vm2)) :port))))
+
+    (with-cleanup
+      (let [nonzero (graph (named :nonzero (exec ["sh" "-c" "exit 9"])))
+            runner (run vm2 nonzero)]
+        (check "target run reports exactly one target"
+          (= 1 (count (get (:result (resolve-node ctx runner)) :targets))))
+
+        (check "intentional nonzero command keeps its status"
+          (= 9 (get (:result (resolve-node ctx nonzero)) :status))))
+
+      (qemu-vm (assoc cfg :state :absent)))
+
+    (let [absent (qemu-vm (assoc cfg :state :absent))]
+      (check "cleanup removed the VM"
+        (= false (get (:result (resolve-node ctx absent)) :changed))))))

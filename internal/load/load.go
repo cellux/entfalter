@@ -187,8 +187,8 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 	sess.push(loadFrame{path: canonical, ns: nsName})
 	defer sess.pop()
 
-	// The loader resolves (import relPath) against the importing file's base
-	// directory and evaluates the target under the same lock.
+	// The loader resolves a path-valued component against the referencing
+	// file's base directory and evaluates the target under the same lock.
 	loader := func(baseDir, relPath string) (*graph.Graph, error) {
 		return importLocked(baseDir, relPath, sess)
 	}
@@ -231,7 +231,7 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 	return g, nil
 }
 
-// importLocked resolves and evaluates one (import relPath) call. It must be
+// importLocked resolves and evaluates one file-component reference. It must be
 // called with loadMu held and an active load context.
 func importLocked(baseDir, relPath string, sess *loadSession) (*graph.Graph, error) {
 	targetPath, err := resolveImport(baseDir, relPath)
@@ -333,13 +333,15 @@ func withFile(filename string, err error) error {
 // let-go's full core refer and unmapping the dangerous names, which keeps every
 // macro's transitive dependencies resolvable.
 //
-// `import` is deliberately NOT in this list: it is now the public ent.core
-// builtin for composing graphs from other .ent files.
+// `import` is unmapped: graph composition is now expressed with path-valued
+// components in graph-taking positions, and let-go's namespace import must not
+// leak back in under that name.
 //
 // Qualified lookups into let-go's global namespace registry (for example
 // (io/slurp ...) or (core/println ...)) remain reachable; hardening against
 // them is explicitly deferred to a later milestone.
 var excludedCoreNames = []string{
+	"import",
 	// Host filesystem and resource I/O.
 	"slurp", "spit", "load-file", "load", "read-line",
 	// Dynamic evaluation and reading.
