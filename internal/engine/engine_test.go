@@ -762,9 +762,23 @@ func TestExecuteWithCleanup(t *testing.T) {
 	})
 }
 
+// sshTargetNodeData builds the runtime node data a running target node exposes.
+func sshTargetNodeData() *vm.PersistentMap {
+	desc := vm.NewPersistentMap([]vm.Value{
+		vm.Keyword("type"), vm.Keyword("ssh"),
+		vm.Keyword("host"), vm.String("127.0.0.1"),
+		vm.Keyword("port"), vm.MakeInt(2222),
+		vm.Keyword("user"), vm.String("ent"),
+		vm.Keyword("key_path"), vm.String("/k"),
+	})
+	return vm.NewPersistentMap([]vm.Value{vm.Keyword("target"), desc})
+}
+
 func TestExecuteRunTargets(t *testing.T) {
 	regOp, unregister := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
-		ctx.RegisterTarget(node, core.Target{Host: "127.0.0.1", Port: 2222, User: "ent", IdentityFile: "/k"})
+		if err := ctx.SetNodeData(node, sshTargetNodeData()); err != nil {
+			return vm.NIL, err
+		}
 		return vm.NIL, nil
 	})
 	defer unregister()
@@ -856,12 +870,12 @@ func TestExecuteRunTargets(t *testing.T) {
 		}
 	})
 
-	t.Run("unregistered target errors", func(t *testing.T) {
+	t.Run("missing target data errors", func(t *testing.T) {
 		unreg := &graph.Node{ID: 42}
 		g := buildGraph(t, unreg)
 		err := Execute(&fakeSession{}, g, NewJSONLReporter(io.Discard))
-		if err == nil || !strings.Contains(err.Error(), "not registered") {
-			t.Fatalf("err = %v, want an unregistered-target error", err)
+		if err == nil || !strings.Contains(err.Error(), ":target") {
+			t.Fatalf("err = %v, want a missing-target error", err)
 		}
 	})
 }
@@ -1086,9 +1100,17 @@ func TestRunParallelOpensIsolatedSessions(t *testing.T) {
 func TestRunParallelMergesBranchState(t *testing.T) {
 	var nodeA, nodeB *graph.Node
 	writer, cleanup := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
-		ctx.SetNodeData(node, vm.NewPersistentMap([]vm.Value{vm.Keyword("id"), vm.MakeInt(node.ID)}))
-		ctx.RegisterTarget(node, core.Target{Host: fmt.Sprintf("h%d", node.ID), Port: 22, User: "ent", IdentityFile: "/k"})
-		return nil, nil
+		data := vm.NewPersistentMap([]vm.Value{
+			vm.Keyword("id"), vm.MakeInt(node.ID),
+			vm.Keyword("target"), vm.NewPersistentMap([]vm.Value{
+				vm.Keyword("type"), vm.Keyword("ssh"),
+				vm.Keyword("host"), vm.String(fmt.Sprintf("h%d", node.ID)),
+				vm.Keyword("port"), vm.MakeInt(22),
+				vm.Keyword("user"), vm.String("ent"),
+				vm.Keyword("key_path"), vm.String("/k"),
+			}),
+		})
+		return nil, ctx.SetNodeData(node, data)
 	})
 	defer cleanup()
 
@@ -1102,17 +1124,14 @@ func TestRunParallelMergesBranchState(t *testing.T) {
 	if _, err := ctx.RunParallel(reportNode, []*graph.Graph{branchA, branchB}); err != nil {
 		t.Fatalf("RunParallel: %v", err)
 	}
-	if data, ok := ctx.LookupNodeData(nodeA); !ok || data.ValueAt(vm.Keyword("id")) != vm.MakeInt(1) {
-		t.Fatalf("nodeA data = %v (ok=%v), want id 1", data, ok)
-	}
-	if data, ok := ctx.LookupNodeData(nodeB); !ok || data.ValueAt(vm.Keyword("id")) != vm.MakeInt(1) {
-		t.Fatalf("nodeB data = %v (ok=%v), want id 1", data, ok)
-	}
-	if _, ok := ctx.LookupTarget(nodeA); !ok {
-		t.Fatal("nodeA target was not merged back")
-	}
-	if _, ok := ctx.LookupTarget(nodeB); !ok {
-		t.Fatal("nodeB target was not merged back")
+	for name, node := range map[string]*graph.Node{"nodeA": nodeA, "nodeB": nodeB} {
+		data, ok := ctx.LookupNodeData(node)
+		if !ok || data.ValueAt(vm.Keyword("id")) != vm.MakeInt(1) {
+			t.Fatalf("%s data = %v (ok=%v), want id 1", name, data, ok)
+		}
+		if got := data.ValueAt(vm.Keyword("target")); got != nil && got != vm.NIL {
+			t.Fatalf("%s leaked a child-produced :target upward: %v", name, got)
+		}
 	}
 }
 
@@ -1140,29 +1159,37 @@ func TestRunParallelDuplicateGraphStaysIsolated(t *testing.T) {
 
 func TestRunParallelInheritsParentState(t *testing.T) {
 	prior := graph.New().Add(coreVar(t, "exec"))
-	stored := vm.NewPersistentMap([]vm.Value{vm.Keyword("fact"), vm.String("prior")})
+	stored := vm.NewPersistentMap([]vm.Value{
+		vm.Keyword("fact"), vm.String("prior"),
+		vm.Keyword("target"), vm.NewPersistentMap([]vm.Value{
+			vm.Keyword("type"), vm.Keyword("ssh"),
+			vm.Keyword("host"), vm.String("prior"),
+			vm.Keyword("port"), vm.MakeInt(22),
+			vm.Keyword("user"), vm.String("ent"),
+			vm.Keyword("key_path"), vm.String("/k"),
+		}),
+	})
 
-	var gotTarget bool
 	var gotData *vm.PersistentMap
 	reader, cleanup := nativeOp(t, func(ctx core.ExecContext, _ *graph.Node) (vm.Value, error) {
-		_, gotTarget = ctx.LookupTarget(prior)
 		gotData, _ = ctx.LookupNodeData(prior)
 		return nil, nil
 	})
 	defer cleanup()
 
 	ctx := newExecContext(nil, nil, NewJSONLReporter(io.Discard))
-	ctx.RegisterTarget(prior, core.Target{Host: "prior", Port: 22, User: "ent", IdentityFile: "/k"})
-	ctx.SetNodeData(prior, stored)
+	if err := ctx.SetNodeData(prior, stored); err != nil {
+		t.Fatal(err)
+	}
 	reportNode := graph.New().Add(reader)
 	if _, err := ctx.RunParallel(reportNode, []*graph.Graph{opBranch(reader)}); err != nil {
 		t.Fatalf("RunParallel: %v", err)
 	}
-	if !gotTarget {
-		t.Fatal("branch could not see a target registered before parallel")
-	}
 	if gotData != stored {
 		t.Fatalf("branch read node data %v, want the pre-parallel snapshot", gotData)
+	}
+	if got := gotData.ValueAt(vm.Keyword("target")); got == nil || got == vm.NIL {
+		t.Fatal("branch could not see the parent :target it inherited")
 	}
 }
 
@@ -1241,8 +1268,7 @@ func TestExecuteRunParallelOpensTargetSessionsPerBranch(t *testing.T) {
 	})
 	defer cleanupRPC()
 	regOp, cleanupReg := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
-		ctx.RegisterTarget(node, core.Target{Host: "h", Port: 22, User: "ent", IdentityFile: "/k"})
-		return nil, nil
+		return nil, ctx.SetNodeData(node, sshTargetNodeData())
 	})
 	defer cleanupReg()
 
@@ -1286,8 +1312,7 @@ func TestRunParallelReportsBranchOutcomes(t *testing.T) {
 // state per target, and the immutable Graph node is never mutated.
 func TestExecuteRunTargetsIsolatesNodeState(t *testing.T) {
 	regOp, unregisterReg := nativeOp(t, func(ctx core.ExecContext, node *graph.Node) (vm.Value, error) {
-		ctx.RegisterTarget(node, core.Target{Host: "127.0.0.1", Port: 2222, User: "ent", IdentityFile: "/k"})
-		return nil, nil
+		return nil, ctx.SetNodeData(node, sshTargetNodeData())
 	})
 	defer unregisterReg()
 

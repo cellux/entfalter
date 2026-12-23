@@ -3,8 +3,8 @@
 // closures on demand.
 //
 // It depends only on github.com/nooga/let-go and the Go standard library; it
-// has no knowledge of graphs, nodes, exec, or qemu-vm. internal/core wires the
-// public ent.pygen surface into `ent.core` and `.ent` scripts.
+// has no knowledge of graphs, nodes, exec, or builtin modules. internal/core
+// wires the public ent.pygen surface into `ent.core` and `.ent` scripts.
 package pygen
 
 import (

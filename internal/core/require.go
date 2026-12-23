@@ -7,15 +7,40 @@ import (
 
 	"github.com/nooga/let-go/pkg/rt"
 	"github.com/nooga/let-go/pkg/vm"
+
+	"ent/internal/modules"
 )
 
-// builtinRequireNSes is the explicit allowlist of builtin namespaces a .ent
-// file may require by symbol. It is intentionally not derived from the runtime
-// namespace registry, so let-go implementation namespaces (io, string, hash,
-// let-go.*) and Entfalter's internal ent.pygen.* helpers stay unreachable.
+// builtinRequireNSes is the explicit allowlist of eagerly initialized builtin
+// namespaces a .ent file may require by symbol. It is intentionally not derived
+// from the runtime namespace registry, so let-go implementation namespaces (io,
+// string, hash, let-go.*) and Entfalter's internal ent.pygen.* helpers stay
+// unreachable. Lazily loaded builtin modules are allowlisted separately through
+// internal/modules.
 var builtinRequireNSes = map[string]bool{
 	"ent.core":  true,
 	"ent.pygen": true,
+}
+
+// allowedRequireNS reports whether ns is a requireable builtin namespace, either
+// eagerly initialized (ent.core, ent.pygen) or a lazily loaded builtin module.
+func allowedRequireNS(ns string) bool {
+	return builtinRequireNSes[ns] || modules.IsBuiltin(ns)
+}
+
+// allowedRequireList renders the allowlist for error messages.
+func allowedRequireList() string {
+	names := make([]string, 0, len(builtinRequireNSes)+len(modules.Names()))
+	for name := range builtinRequireNSes {
+		names = append(names, name)
+	}
+	names = append(names, modules.Names()...)
+	return strings.Join(sortedSymbolsStrings(names), ", ")
+}
+
+func sortedSymbolsStrings(in []string) []string {
+	sort.Strings(in)
+	return in
 }
 
 // requireLibspec is one parsed, validated libspec. Exactly one of nsName/path
@@ -270,6 +295,9 @@ func resolveRequireTarget(state *loadState, ls requireLibspec) (*vm.Namespace, e
 		if !strings.HasSuffix(ls.path, ".ent") {
 			return nil, fmt.Errorf("require: module path %q must end in .ent", ls.path)
 		}
+		if state.embedded {
+			return nil, fmt.Errorf("require: filesystem-relative module %q is not allowed from a builtin module (use a namespace libspec)", ls.path)
+		}
 		if state.modules == nil {
 			return nil, fmt.Errorf("require: path modules are not available in this load")
 		}
@@ -285,14 +313,31 @@ func resolveRequireTarget(state *loadState, ls requireLibspec) (*vm.Namespace, e
 	if ls.nsName == "" {
 		return nil, fmt.Errorf("require: libspec has no namespace")
 	}
-	if !builtinRequireNSes[ls.nsName] {
-		return nil, fmt.Errorf("require: namespace %q is not allowed (allowed: ent.core, ent.pygen)", ls.nsName)
+	if !allowedRequireNS(ls.nsName) {
+		return nil, fmt.Errorf("require: namespace %q is not allowed (allowed: %s)", ls.nsName, allowedRequireList())
 	}
-	ns := rt.LookupNS(ls.nsName)
-	if ns == nil {
-		return nil, fmt.Errorf("require: namespace %s is not registered", ls.nsName)
+	// Lazily loaded builtin modules go through the active load's resolver first:
+	// it owns the cache and the in-progress cycle stack, so a recursive require
+	// reports a cycle instead of observing a partially compiled namespace that
+	// rt.LookupNS would otherwise return.
+	if modules.IsBuiltin(ls.nsName) {
+		if state.builtins == nil {
+			return nil, fmt.Errorf("require: builtin module %s is not available in this load", ls.nsName)
+		}
+		ns, err := state.builtins(ls.nsName)
+		if err != nil {
+			return nil, err
+		}
+		if ns == nil {
+			return nil, fmt.Errorf("require: builtin module %s did not produce a namespace", ls.nsName)
+		}
+		return ns, nil
 	}
-	return ns, nil
+	// Eagerly initialized builtins are already in the registry.
+	if ns := rt.LookupNS(ls.nsName); ns != nil {
+		return ns, nil
+	}
+	return nil, fmt.Errorf("require: namespace %s is not registered", ls.nsName)
 }
 
 // applyLibspec installs the alias, refers, renames, and excludes of one

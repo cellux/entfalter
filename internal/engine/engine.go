@@ -216,30 +216,28 @@ func newExecContext(open SessionFactory, s Session, reporter Reporter) *execCont
 		session:   s,
 		reporter:  reporter,
 		loadedOps: make(map[string]bool),
-		targets:   make(map[*graph.Node]core.Target),
 		nodeState: make(map[*graph.Node]*vm.PersistentMap),
 	}
 }
 
 // execContext carries one run's transport, reporter, request counter, installed
-// operators, and registered targets. It implements core.ExecContext, so node
+// operators, and runtime node data. It implements core.ExecContext, so node
 // operators drive all execution through the opaque context handed to
-// ent.core/run-node methods.
+// ent.core/run-node methods. Target descriptors are ordinary node data
+// (:target), so there is no separate target table here.
 type execContext struct {
 	open      SessionFactory
 	session   Session
 	reporter  Reporter
 	requestID int
 	loadedOps map[string]bool
-	targets   map[*graph.Node]core.Target
 	// nodeState holds each node's latest runtime snapshot, keyed by the
 	// canonical *graph.Node pointer. It lives on the context (never on the
 	// immutable Graph), so repeated runs of the same sub-graph stay isolated.
 	nodeState map[*graph.Node]*vm.PersistentMap
-	// parentTargets and parentNodeState are read-only snapshots inherited by a
-	// parallel branch context so it can see targets and node data registered
-	// before the parallel node. Writes always go to the branch-local maps.
-	parentTargets   map[*graph.Node]core.Target
+	// parentNodeState is a read-only snapshot inherited by a parallel/test
+	// branch context so it can see node data recorded before the branch. Writes
+	// always go to the branch-local map.
 	parentNodeState map[*graph.Node]*vm.PersistentMap
 	// permissive disables promotion of a domain :status :failed to an execution
 	// error. test-suite enables it for its cases (and everything they nest), so
@@ -518,7 +516,7 @@ func (c *execContext) EnsurePythonOp(name, source string) error {
 }
 
 // RunSubGraph executes each node of subGraph against this same context,
-// reusing its session, installed operators, request counter, targets, and
+// reusing its session, installed operators, request counter, node state, and
 // reporter.
 func (c *execContext) RunSubGraph(subGraph *graph.Graph) error {
 	if subGraph == nil {
@@ -527,25 +525,11 @@ func (c *execContext) RunSubGraph(subGraph *graph.Graph) error {
 	return c.run(subGraph)
 }
 
-// RegisterTarget records the SSH target for a target node.
-func (c *execContext) RegisterTarget(node *graph.Node, target core.Target) {
-	c.targets[node] = target
-}
-
-// LookupTarget returns the SSH target registered for node, falling back to the
-// read-only parent snapshot inherited by a parallel branch context.
-func (c *execContext) LookupTarget(node *graph.Node) (core.Target, bool) {
-	if target, ok := c.targets[node]; ok {
-		return target, true
-	}
-	target, ok := c.parentTargets[node]
-	return target, ok
-}
-
 // SetNodeData records node's latest runtime data snapshot on this run's
 // context. A nil map becomes an empty override so it never falls back to the
-// node's load-time Data. The data is validated before nodeState changes, so a
-// rejected update leaves the previous snapshot intact.
+// node's load-time Data. The data is validated structurally (including the
+// reserved :target shape) before nodeState changes, so a rejected update leaves
+// the previous snapshot intact.
 func (c *execContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) error {
 	if node == nil {
 		return nil
@@ -556,8 +540,78 @@ func (c *execContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) erro
 	if err := core.ValidateBoundaryValue(data, "node.data"); err != nil {
 		return err
 	}
+	if err := core.ValidateTargetData(data); err != nil {
+		return err
+	}
 	c.nodeState[node] = data
 	return nil
+}
+
+// nodeStateSnapshot flattens the inherited parent snapshot and this context's
+// own node data into a read-only map for a child context. A child sees every
+// ancestor's ordinary state (and :target descriptors) while it runs, but its
+// own writes never leak a :target upward.
+func (c *execContext) nodeStateSnapshot() map[*graph.Node]*vm.PersistentMap {
+	out := make(map[*graph.Node]*vm.PersistentMap, len(c.parentNodeState)+len(c.nodeState))
+	for n, d := range c.parentNodeState {
+		out[n] = d
+	}
+	for n, d := range c.nodeState {
+		out[n] = d
+	}
+	return out
+}
+
+// targetKey is the reserved node-data key carrying a typed target descriptor.
+var targetKey = vm.Keyword("target")
+
+// stripTarget returns data without the reserved :target key, leaving an
+// already-targetless map untouched.
+func stripTarget(data *vm.PersistentMap) *vm.PersistentMap {
+	if data == nil {
+		return nil
+	}
+	if data.ValueAt(targetKey) == nil {
+		return data
+	}
+	return data.Dissoc(targetKey).(*vm.PersistentMap)
+}
+
+// mergeChildNodeState copies child-produced ordinary node data back into the
+// parent after a child context completes. Child-produced :target descriptors
+// are always excluded: a node's target is authoritative only on the controller
+// that produced it, so a target like 127.0.0.1 seen inside an SSH session is
+// never reinterpreted from the controller's network perspective. When the
+// parent already has a snapshot for the node, the parent's own :target is
+// preserved while the child's non-target fields are merged. A node written by
+// more than one child is skipped so the merge is deterministic.
+func mergeChildNodeState(parent map[*graph.Node]*vm.PersistentMap, children []*execContext) {
+	writers := make(map[*graph.Node]int)
+	for _, child := range children {
+		if child == nil {
+			continue
+		}
+		for n := range child.nodeState {
+			writers[n]++
+		}
+	}
+	for _, child := range children {
+		if child == nil {
+			continue
+		}
+		for n, d := range child.nodeState {
+			if writers[n] != 1 {
+				continue
+			}
+			merged := stripTarget(d)
+			if prev, ok := parent[n]; ok {
+				if pt := prev.ValueAt(targetKey); pt != nil && pt != vm.NIL {
+					merged = merged.Assoc(targetKey, pt).(*vm.PersistentMap)
+				}
+			}
+			parent[n] = merged
+		}
+	}
 }
 
 // LookupNodeData returns node's runtime data snapshot, if one is recorded,
@@ -576,22 +630,17 @@ func (c *execContext) LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool)
 
 // RunOnTarget runs subGraph over SSH against one target, attributing every
 // inner outcome to the target node. The session is opened lazily on the first
-// inner RPC and closed afterwards. The child context inherits the current
-// permissive mode so suite cases see domain failures on a target too.
+// inner RPC and closed afterwards. The child context is fresh (the same
+// sub-graph node re-executes with no state from a previous target run) and
+// inherits the current permissive mode. Child-produced :target descriptors are
+// stripped from the upward merge; the last target run wins for ordinary fields
+// when the same node runs against several targets.
 func (c *execContext) RunOnTarget(targetNode *graph.Node, target core.Target, subGraph *graph.Graph) error {
 	targetReporter := c.reporter.WithTarget(&protocol.NodeRef{ID: targetNode.ID, Name: targetNode.Name})
 	child := c.childContext(func() (Session, error) { return openTargetSession(target) }, targetReporter)
 	runErr := child.run(subGraph)
 	closeErr := child.close()
-	// Make the target run's node snapshots visible to later nodes so a
-	// downstream check can resolve a node executed on the target. The last
-	// target run wins when the same node runs against several targets.
-	for n, d := range child.nodeState {
-		c.nodeState[n] = d
-	}
-	for n, t := range child.targets {
-		c.targets[n] = t
-	}
+	mergeChildNodeState(c.nodeState, []*execContext{child})
 	if runErr != nil {
 		return runErr
 	}
@@ -626,22 +675,9 @@ func (c *execContext) runBranchesParallel(node *graph.Node, branches []*graph.Gr
 
 	locked := newLockedReporter(c.reporter)
 
-	// Flattened read-only snapshots: inherited ancestors plus this context's own
-	// state, so a nested parallel sees every ancestor too.
-	snapTargets := make(map[*graph.Node]core.Target, len(c.parentTargets)+len(c.targets))
-	for n, t := range c.parentTargets {
-		snapTargets[n] = t
-	}
-	for n, t := range c.targets {
-		snapTargets[n] = t
-	}
-	snapNodeState := make(map[*graph.Node]*vm.PersistentMap, len(c.parentNodeState)+len(c.nodeState))
-	for n, d := range c.parentNodeState {
-		snapNodeState[n] = d
-	}
-	for n, d := range c.nodeState {
-		snapNodeState[n] = d
-	}
+	// Flattened read-only node-data snapshot: inherited ancestors plus this
+	// context's own state, so a nested parallel sees every ancestor too.
+	snapNodeState := c.nodeStateSnapshot()
 
 	outcomes := make([]core.BranchOutcome, len(branches))
 	children := make([]*execContext, len(branches))
@@ -658,7 +694,6 @@ func (c *execContext) runBranchesParallel(node *graph.Node, branches []*graph.Gr
 			if testSuite {
 				child.permissive = true
 			}
-			child.parentTargets = snapTargets
 			child.parentNodeState = snapNodeState
 			runErr := child.run(branch)
 			closeErr := child.close()
@@ -676,7 +711,7 @@ func (c *execContext) runBranchesParallel(node *graph.Node, branches []*graph.Gr
 	}
 	wg.Wait()
 
-	mergeParallelState(c, children)
+	mergeChildNodeState(c.nodeState, children)
 
 	if testSuite {
 		return outcomes, nil
@@ -705,41 +740,6 @@ func (c *execContext) runBranchesParallel(node *graph.Node, branches []*graph.Gr
 		return outcomes, ErrNodeFailed
 	}
 	return outcomes, nil
-}
-
-// mergeParallelState copies branch-local writes back into the parent context
-// after every branch has completed. A node written by more than one branch
-// (only possible when the same unnamed graph was passed twice) is skipped, so
-// the merge can never nondeterministically clobber one branch's state.
-func mergeParallelState(parent *execContext, children []*execContext) {
-	targetWriters := make(map[*graph.Node]int)
-	stateWriters := make(map[*graph.Node]int)
-	for _, child := range children {
-		if child == nil {
-			continue
-		}
-		for n := range child.targets {
-			targetWriters[n]++
-		}
-		for n := range child.nodeState {
-			stateWriters[n]++
-		}
-	}
-	for _, child := range children {
-		if child == nil {
-			continue
-		}
-		for n, t := range child.targets {
-			if targetWriters[n] == 1 {
-				parent.targets[n] = t
-			}
-		}
-		for n, d := range child.nodeState {
-			if stateWriters[n] == 1 {
-				parent.nodeState[n] = d
-			}
-		}
-	}
 }
 
 // targetSessionFactory opens a Session for one target. It is a seam so tests

@@ -1,4 +1,4 @@
-;; Slow Ent CI suite: user-facing qemu-vm workflows, including running graphs
+;; Slow Ent CI suite: user-facing ent.modules.qemu workflows, including running graphs
 ;; on a VM target and cleaning the VM up.
 ;;
 ;; Run with: make test-ent-integration   (or: ./ent tests/integration/main.ent)

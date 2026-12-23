@@ -243,10 +243,16 @@ func validateNodeArgsBoundary(args []vm.Value) error {
 }
 
 // validateNodeDataBoundary validates an effective node data map. It is used
-// before a node is appended and before runtime data replaces existing state.
+// before a node is appended and before runtime data replaces existing state. In
+// addition to the deferred-value boundary it enforces the structural shape of
+// the reserved :target key so malformed target descriptors are rejected at
+// write time.
 func validateNodeDataBoundary(data *vm.PersistentMap) error {
 	if data == nil {
 		return nil
 	}
-	return ValidateBoundaryValue(data, "node.data")
+	if err := ValidateBoundaryValue(data, "node.data"); err != nil {
+		return err
+	}
+	return ValidateTargetData(data)
 }

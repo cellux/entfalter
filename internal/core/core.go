@@ -30,9 +30,6 @@ var coreSrc string
 //go:embed exec.lg
 var execLg string
 
-//go:embed qemu_vm.lg
-var qemuVMLg string
-
 // initErr is set if compiling the embedded ent.core source fails at init.
 var initErr error
 
@@ -41,9 +38,10 @@ func init() {
 }
 
 // initCore creates ent.core, installs the private primitives, and compiles the
-// embedded core.lg followed by the self-contained qemu_vm.lg into it. It saves
-// and restores rt.CurrentNS so package initialization does not leave the
-// runtime pointed at ent.core.
+// embedded core.lg and exec.lg into it. Builtin modules (for example
+// ent.modules.qemu) are deliberately not compiled here: they are initialized
+// lazily on first require. It saves and restores rt.CurrentNS so package
+// initialization does not leave the runtime pointed at ent.core.
 func initCore() error {
 	prev := rt.CurrentNS.Deref()
 	defer rt.CurrentNS.SetRoot(prev)
@@ -71,7 +69,6 @@ func initCore() error {
 	for _, src := range []struct{ name, text string }{
 		{"ent.core/core.lg", coreSrc},
 		{"ent.core/exec.lg", execLg},
-		{"ent.core/qemu_vm.lg", qemuVMLg},
 	} {
 		ctx := compiler.NewCompiler(vm.NewConsts(), ns)
 		ctx.SetSource(src.name)
@@ -99,7 +96,6 @@ func registerPrimitives(ns *vm.Namespace) error {
 		"run-test-suite*":     runTestSuitePrim,
 		"with-cleanup*":       withCleanup,
 		"ensure-python-op*":   ensurePythonOp,
-		"register-target*":    registerTarget,
 		"run-targets*":        runTargets,
 		"run-with-cleanup*":   runWithCleanup,
 		"graph?*":             graphPred,
@@ -150,15 +146,26 @@ type FileLoader func(baseDir, relPath string) (*graph.Graph, error)
 // `require` primitive invokes it. It is nil outside a .ent file load.
 type ModuleLoader func(baseDir, relPath string) (*vm.Namespace, error)
 
+// BuiltinLoader lazily initializes one builtin module namespace by name. It is
+// supplied by internal/load on the active load context so the controlled
+// `require` primitive can initialize builtin source without internal/core
+// depending on the compiler or internal/modules. It is nil outside a .ent file
+// load or when no builtin resolver is wired.
+type BuiltinLoader func(nsName string) (*vm.Namespace, error)
+
 // loadState is the active load pushed onto activeLoad for the duration of a
 // WithLoadContext call. It carries the graph appended to by add-node*, the base
 // directory used to resolve relative path components, the loader that
-// recursive file references use, and the loader that path `require`s use.
+// recursive file references use, the loader that path `require`s use, the
+// lazy builtin-module resolver, and whether the current source is embedded
+// (builtin) so filesystem-relative requires can be rejected.
 type loadState struct {
-	graph   *graph.Graph
-	baseDir string
-	loader  FileLoader
-	modules ModuleLoader
+	graph    *graph.Graph
+	baseDir  string
+	loader   FileLoader
+	modules  ModuleLoader
+	builtins BuiltinLoader
+	embedded bool
 }
 
 // activeLoad is the current load. It is non-nil only for the duration of a
@@ -175,13 +182,16 @@ var (
 // loader. Top-level calls are serialized by graphMu; the active load is always
 // cleared.
 func WithLoadContext(g *graph.Graph, baseDir string, loader FileLoader, fn func() error) error {
-	return WithLoadContextRequirer(g, baseDir, loader, nil, fn)
+	return WithLoadContextRequirer(g, baseDir, loader, nil, nil, fn)
 }
 
-// WithLoadContextRequirer is WithLoadContext plus the path-module loader used
-// by the controlled `require` primitive. internal/load supplies modules; all
-// other callers pass nil through WithLoadContext.
-func WithLoadContextRequirer(g *graph.Graph, baseDir string, loader FileLoader, modules ModuleLoader, fn func() error) error {
+// WithLoadContextRequirer is WithLoadContext plus the path-module loader and
+// the lazy builtin-module resolver used by the controlled `require` primitive.
+// internal/load supplies both; all other callers pass nil through
+// WithLoadContext. It labels the source as non-embedded; builtin compilation
+// uses WithNestedLoadContextEmbedded so filesystem-relative requires can be
+// rejected.
+func WithLoadContextRequirer(g *graph.Graph, baseDir string, loader FileLoader, modules ModuleLoader, builtins BuiltinLoader, fn func() error) error {
 	if g == nil {
 		return fmt.Errorf("core: active graph is nil")
 	}
@@ -191,7 +201,7 @@ func WithLoadContextRequirer(g *graph.Graph, baseDir string, loader FileLoader, 
 	graphMu.Lock()
 	defer graphMu.Unlock()
 	defer bindCallbacks(vm.RootExecContext)()
-	prev := activeLoad.Swap(&loadState{graph: g, baseDir: baseDir, loader: loader, modules: modules})
+	prev := activeLoad.Swap(&loadState{graph: g, baseDir: baseDir, loader: loader, modules: modules, builtins: builtins})
 	defer activeLoad.Store(prev)
 	return fn()
 }
@@ -209,6 +219,15 @@ func WithActiveGraph(g *graph.Graph, fn func() error) error {
 // cannot deadlock. It reports an error when no load context is active, which also
 // protects the shared pointer from unsynchronized mutation under -race.
 func WithNestedLoadContext(g *graph.Graph, baseDir string, fn func() error) error {
+	return WithNestedLoadContextEmbedded(g, baseDir, false, fn)
+}
+
+// WithNestedLoadContextEmbedded is WithNestedLoadContext plus the embedded
+// marker. Builtin module compilation passes embedded=true so a
+// filesystem-relative `require` from embedded source is rejected before it can
+// resolve against the caller's baseDir. Nested file imports and (graph ...)
+// composition pass embedded=false.
+func WithNestedLoadContextEmbedded(g *graph.Graph, baseDir string, embedded bool, fn func() error) error {
 	if g == nil {
 		return fmt.Errorf("core: nested active graph is nil")
 	}
@@ -219,7 +238,14 @@ func WithNestedLoadContext(g *graph.Graph, baseDir string, fn func() error) erro
 	if prev == nil {
 		return fmt.Errorf("core: no load is active")
 	}
-	activeLoad.Store(&loadState{graph: g, baseDir: baseDir, loader: prev.loader, modules: prev.modules})
+	activeLoad.Store(&loadState{
+		graph:    g,
+		baseDir:  baseDir,
+		loader:   prev.loader,
+		modules:  prev.modules,
+		builtins: prev.builtins,
+		embedded: embedded,
+	})
 	defer activeLoad.Store(prev)
 	return fn()
 }
@@ -241,8 +267,8 @@ type RPCContext interface {
 }
 
 // Target identifies one locally-hosted execution target (a running VM) that a
-// sub-graph can be run against. KeyPath is the identity file: it is named
-// "key_path" in the ent.core surface.
+// sub-graph can be run against. IdentityFile is the SSH identity file: it is
+// named "key_path" in a target descriptor.
 type Target struct {
 	Host         string
 	Port         int
@@ -260,14 +286,14 @@ type BranchOutcome struct {
 
 // ExecContext is the full execution surface available to node operators. It
 // extends RPCContext with per-session operator installation, reporting,
-// sub-graph execution, target management, and parallel branch execution.
+// sub-graph execution, target execution, and parallel branch execution. Target
+// descriptors are ordinary node data (:target), not a separate registry, so
+// the context exposes node-data reads/writes rather than target storage.
 type ExecContext interface {
 	RPCContext
 	EnsurePythonOp(name, source string) error
 	HasPythonOp(name string) bool
 	RunSubGraph(g *graph.Graph) error
-	RegisterTarget(node *graph.Node, target Target)
-	LookupTarget(node *graph.Node) (Target, bool)
 	SetNodeData(node *graph.Node, data *vm.PersistentMap) error
 	LookupNodeData(node *graph.Node) (*vm.PersistentMap, bool)
 	RunOnTarget(targetNode *graph.Node, target Target, subGraph *graph.Graph) error
@@ -360,6 +386,11 @@ func recordNodeReturn(ctx ExecContext, node *graph.Node, ret vm.Value) error {
 			return fmt.Errorf("core: node %d run returned a different node (node %d)", node.ID, retNode.ID)
 		}
 		data, _ := graph.UnwrapNodeData(ret)
+		// Validate the reserved :target shape here, before any context stores it,
+		// so a custom ExecContext cannot persist a malformed target descriptor.
+		if err := validateNodeDataBoundary(data); err != nil {
+			return err
+		}
 		if err := ctx.SetNodeData(node, data); err != nil {
 			return err
 		}
@@ -607,8 +638,8 @@ func lookupNodeRun(vs []vm.Value) (vm.Value, error) {
 // resolveNode implements ent.core/resolve-node*: (resolve-node* ctx node). It
 // returns the node's latest snapshot in ctx (carrying runtime data attached by
 // an earlier `run`, or its load-time prepare data when none is stored yet),
-// always wrapping the canonical *Node pointer so downstream nodes and
-// register-target* keep exact node identity.
+// always wrapping the canonical *Node pointer so downstream nodes keep exact
+// node identity.
 func resolveNode(vs []vm.Value) (vm.Value, error) {
 	if len(vs) != 2 {
 		return vm.NIL, fmt.Errorf("resolve-node*: expected 2 arguments, got %d", len(vs))
@@ -760,52 +791,102 @@ func ensurePythonOp(vs []vm.Value) (vm.Value, error) {
 	return vm.NIL, nil
 }
 
-// registerTarget implements ent.core/register-target*: it validates a decoded
-// target map and records it against the given target node.
-func registerTarget(vs []vm.Value) (vm.Value, error) {
-	if len(vs) != 3 {
-		return vm.NIL, fmt.Errorf("register-target*: expected 3 arguments, got %d", len(vs))
+// effectiveNodeData returns a node's effective data: its latest runtime
+// snapshot when one is recorded, otherwise its load-time prepare data. It is
+// how run-targets* reads declarative :target data without a registry.
+func effectiveNodeData(ctx ExecContext, node *graph.Node) (*vm.PersistentMap, bool) {
+	if data, ok := ctx.LookupNodeData(node); ok {
+		return data, true
 	}
-	ctx, ok := UnwrapContext(vs[0])
-	if !ok {
-		return vm.NIL, fmt.Errorf("register-target*: first argument is %s, want an execution context", argType(vs[0]))
+	if node.Data != nil {
+		return node.Data, true
 	}
-	node, ok := graph.UnwrapNode(vs[1])
-	if !ok {
-		return vm.NIL, fmt.Errorf("register-target*: second argument is %s, want an ent.node", argType(vs[1]))
-	}
-	mapper, ok := asMapLike(vs[2])
-	if !ok {
-		return vm.NIL, fmt.Errorf("register-target*: third argument is %s, want a map", argType(vs[2]))
-	}
+	return nil, false
+}
 
-	host, err := stringField(mapper, "host")
-	if err != nil {
-		return vm.NIL, fmt.Errorf("register-target*: %w", err)
+// ValidateTargetData structurally validates the reserved :target node-data key:
+// when present it must be a map carrying a keyword :type. It is enforced on
+// every runtime node-data write (and at commit) so malformed reserved target
+// data can never be stored. Type-specific field validation happens when
+// (run ...) consumes the descriptor.
+func ValidateTargetData(data *vm.PersistentMap) error {
+	if data == nil {
+		return nil
 	}
-	user, err := stringField(mapper, "user")
-	if err != nil {
-		return vm.NIL, fmt.Errorf("register-target*: %w", err)
+	val := data.ValueAt(vm.Keyword("target"))
+	if val == nil || val == vm.NIL {
+		return nil
 	}
-	key, err := stringField(mapper, "key_path")
-	if err != nil {
-		return vm.NIL, fmt.Errorf("register-target*: %w", err)
-	}
-	portVal, ok := mapper.mapGet("port")
+	mapper, ok := asMapLike(val)
 	if !ok {
-		return vm.NIL, fmt.Errorf("register-target*: map is missing %q", "port")
+		return fmt.Errorf(":target is %s, want a map", argType(val))
 	}
-	port, ok := portVal.(vm.Int)
-	if !ok || port <= 0 {
-		return vm.NIL, fmt.Errorf("register-target*: port is %s, want a positive integer", argType(portVal))
+	typeVal, ok := mapper.mapGet("type")
+	if !ok {
+		return fmt.Errorf(":target is missing :type")
 	}
+	if _, ok := typeVal.(vm.Keyword); !ok {
+		return fmt.Errorf(":target :type is %s, want a keyword", argType(typeVal))
+	}
+	return nil
+}
 
-	ctx.RegisterTarget(node, Target{Host: host, Port: int(port), User: user, IdentityFile: key})
-	return vm.NIL, nil
+// targetFromNode reads a target node's effective :target data, validates the
+// selected type's required fields, and converts an :ssh descriptor into the
+// internal Target. Missing, malformed, or unsupported data produces an
+// actionable error and never reuses stale target information.
+func targetFromNode(ctx ExecContext, node *graph.Node) (Target, error) {
+	data, ok := effectiveNodeData(ctx, node)
+	if !ok {
+		return Target{}, fmt.Errorf("node %d has no :target data (run the target node before using it)", node.ID)
+	}
+	val := data.ValueAt(vm.Keyword("target"))
+	if val == nil || val == vm.NIL {
+		return Target{}, fmt.Errorf("node %d has no :target (a running target node produces a typed descriptor)", node.ID)
+	}
+	mapper, ok := asMapLike(val)
+	if !ok {
+		return Target{}, fmt.Errorf("node %d :target is %s, want a map", node.ID, argType(val))
+	}
+	typeVal, ok := mapper.mapGet("type")
+	if !ok {
+		return Target{}, fmt.Errorf("node %d :target is missing :type", node.ID)
+	}
+	kw, ok := typeVal.(vm.Keyword)
+	if !ok || kw == "" {
+		return Target{}, fmt.Errorf("node %d :target :type is %s, want a keyword", node.ID, argType(typeVal))
+	}
+	switch string(kw) {
+	case "ssh":
+		host, err := stringField(mapper, "host")
+		if err != nil {
+			return Target{}, fmt.Errorf("node %d :ssh target: %w", node.ID, err)
+		}
+		user, err := stringField(mapper, "user")
+		if err != nil {
+			return Target{}, fmt.Errorf("node %d :ssh target: %w", node.ID, err)
+		}
+		key, err := stringField(mapper, "key_path")
+		if err != nil {
+			return Target{}, fmt.Errorf("node %d :ssh target: %w", node.ID, err)
+		}
+		portVal, ok := mapper.mapGet("port")
+		if !ok {
+			return Target{}, fmt.Errorf("node %d :ssh target is missing %q", node.ID, "port")
+		}
+		port, ok := portVal.(vm.Int)
+		if !ok || port <= 0 {
+			return Target{}, fmt.Errorf("node %d :ssh target port is %s, want a positive integer", node.ID, argType(portVal))
+		}
+		return Target{Host: host, Port: int(port), User: user, IdentityFile: key}, nil
+	default:
+		return Target{}, fmt.Errorf("node %d :target :type %s is not supported (supported: :ssh)", node.ID, kw)
+	}
 }
 
 // runTargets implements ent.core/run-targets*: (run-targets* ctx node targets
-// sub-graph). It runs sub-graph sequentially against each target node, failing
+// sub-graph). It reads each target node's declarative :target from its
+// effective runtime data and runs sub-graph sequentially against it, failing
 // fast, then reports the run.
 func runTargets(vs []vm.Value) (vm.Value, error) {
 	if len(vs) != 4 {
@@ -829,14 +910,14 @@ func runTargets(vs []vm.Value) (vm.Value, error) {
 	}
 
 	refs := make([]map[string]any, 0, len(targets))
-	for _, tv := range targets {
+	for i, tv := range targets {
 		targetNode, ok := graph.UnwrapNode(tv)
 		if !ok {
-			return vm.NIL, fmt.Errorf("run-targets*: target element is %s, want an ent.node", argType(tv))
+			return vm.NIL, fmt.Errorf("run-targets*: target element %d is %s, want an ent.node", i, argType(tv))
 		}
-		target, ok := ctx.LookupTarget(targetNode)
-		if !ok {
-			return vm.NIL, fmt.Errorf("run-targets*: target node %d is not registered", targetNode.ID)
+		target, err := targetFromNode(ctx, targetNode)
+		if err != nil {
+			return vm.NIL, fmt.Errorf("run-targets*: target %d: %w", i, err)
 		}
 		if err := ctx.RunOnTarget(targetNode, target, subGraph); err != nil {
 			return vm.NIL, err
@@ -950,8 +1031,9 @@ func nodePred(vs []vm.Value) (vm.Value, error) {
 	return vm.FALSE, nil
 }
 
-// mapLike is a small adapter over let-go's map representations used by
-// register-target*. Keys are keywords, matching decoded executor results.
+// mapLike is a small adapter over let-go's map representations used to read
+// target descriptors and normalized vm configs. Keys are keywords, matching
+// decoded executor results.
 type mapLike interface {
 	mapGet(key string) (vm.Value, bool)
 	mapLen() int
@@ -960,7 +1042,7 @@ type mapLike interface {
 type mapLikeValue struct{ v vm.Value }
 
 func (m mapLikeValue) mapGet(key string) (vm.Value, bool) {
-	// Decoded executor results use keyword keys, while the qemu-vm config map
+	// Decoded executor results use keyword keys, while the builtin vm config map
 	// keeps string keys for JSON encoding; accept either.
 	switch x := m.v.(type) {
 	case vm.Map:
@@ -1216,14 +1298,6 @@ func (c markingContext) HasPythonOp(name string) bool {
 
 func (c markingContext) RunSubGraph(g *graph.Graph) error {
 	return markRPCError(c.inner.RunSubGraph(g))
-}
-
-func (c markingContext) RegisterTarget(node *graph.Node, target Target) {
-	c.inner.RegisterTarget(node, target)
-}
-
-func (c markingContext) LookupTarget(node *graph.Node) (Target, bool) {
-	return c.inner.LookupTarget(node)
 }
 
 func (c markingContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) error {

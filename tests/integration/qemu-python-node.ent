@@ -1,6 +1,8 @@
 ;; Run a user-defined Python node against a QEMU target and verify that the
 ;; result is the same kind of ordinary node result as on the local executor.
 
+(require '[ent.modules.qemu :as qemu])
+
 (py/define (double-op x)
   (return {"value" (* x 2)}))
 
@@ -18,7 +20,7 @@
            :cache-dir "../../.cache/images"
            :state-dir "../../.cache/vms"}]
   (with-cleanup
-    (let [vm (qemu-vm cfg)
+    (let [vm (qemu/vm cfg)
           remote (graph (named :remote (doubler 21)))
           runner (run vm remote)]
       (check "target run reports exactly one target"
@@ -26,4 +28,4 @@
 
       (check "user-defined Python node returns its value on a QEMU target"
         (= 42 (get (:result (resolve-node ctx remote)) :value))))
-    (qemu-vm (assoc cfg :state :absent))))
+    (qemu/vm (assoc cfg :state :absent))))

@@ -1,6 +1,8 @@
 ;; Boot a VM, run a graph on it over SSH, verify the target-attributed exec
 ;; result, and always remove the VM with with-cleanup.
 
+(require '[ent.modules.qemu :as qemu])
+
 (let [image-env (os/getenv "ENT_QEMU_IMAGE")
       cfg {:name "ent-ci-qemu-exec"
            :image (if (= "" image-env)
@@ -9,7 +11,7 @@
            :cache-dir "../../.cache/images"
            :state-dir "../../.cache/vms"}]
   (with-cleanup
-    (let [vm (qemu-vm cfg)
+    (let [vm (qemu/vm cfg)
           remote (graph (named :remote (exec "printf remote-ok")))
           runner (run vm remote)]
       (check "target run reports exactly one target"
@@ -20,4 +22,4 @@
 
       (check "target-attributed exec succeeded"
         (= 0 (get (:result (resolve-node ctx remote)) :status))))
-    (qemu-vm (assoc cfg :state :absent))))
+    (qemu/vm (assoc cfg :state :absent))))

@@ -19,6 +19,7 @@ import (
 
 	"ent/internal/core"
 	"ent/internal/graph"
+	"ent/internal/modules"
 	"ent/internal/pygen"
 )
 
@@ -35,6 +36,18 @@ var loadMu sync.Mutex
 // (and its vars) persists for the process lifetime, matching Clojure's loaded
 // libraries; the top-level script namespace remains temporary.
 var moduleCache = map[string]*vm.Namespace{}
+
+// builtinModuleCache maps a builtin module namespace (ent.modules.qemu) to its
+// lazily initialized namespace. Like moduleCache it is process-global and
+// protected by loadMu. Success is cached; a failed initialization is removed so
+// a later independent require can retry.
+var builtinModuleCache = map[string]*vm.Namespace{}
+
+// builtinLoadStack is the in-progress builtin initialization stack used for
+// cycle detection, tracked separately from the namespace registry so a
+// recursive builtin require reports a clear cycle instead of observing a
+// partially compiled namespace. loadMu is held for its whole lifetime.
+var builtinLoadStack []string
 
 // scriptNSPrefix namespaces every loaded .ent file as ent.scripts.<NAME>,
 // keeping user scripts cleanly separated from ent.core and future ent.* system
@@ -99,7 +112,7 @@ func File(path string) (*graph.Graph, error) {
 	}
 	loadMu.Lock()
 	defer loadMu.Unlock()
-	return loadFileLocked(abs, abs, &loadSession{}, false)
+	return loadFileLocked(abs, abs, &loadSession{}, false, false)
 }
 
 // Source evaluates let-go source in the script namespace derived from filename
@@ -113,28 +126,29 @@ func Source(filename, src string) (*graph.Graph, error) {
 	if err != nil {
 		canonical = filename
 	}
-	return sourceLocked(filename, src, filepath.Dir(filename), canonical, &loadSession{}, false)
+	return sourceLocked(filename, src, filepath.Dir(filename), canonical, &loadSession{}, false, false)
 }
 
 // loadFileLocked reads and evaluates an already-resolved file. It must be
 // called with loadMu held and never acquires it itself.
-func loadFileLocked(absPath, displayPath string, sess *loadSession, nested bool) (*graph.Graph, error) {
+func loadFileLocked(absPath, displayPath string, sess *loadSession, nested, embedded bool) (*graph.Graph, error) {
 	src, err := os.ReadFile(absPath)
 	if err != nil {
 		return nil, withFile(displayPath, err)
 	}
-	return sourceLocked(displayPath, string(src), filepath.Dir(absPath), absPath, sess, nested)
+	return sourceLocked(displayPath, string(src), filepath.Dir(absPath), absPath, sess, nested, embedded)
 }
 
 // sourceLocked evaluates src for filename and returns its graph. nested
 // selects the nested load-context form so recursive imports do not re-lock
-// graphMu; top-level entries pass false.
-func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, nested bool) (*graph.Graph, error) {
+// graphMu; top-level entries pass false. embedded marks builtin module source
+// (filesystem-relative requires are rejected).
+func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, nested, embedded bool) (*graph.Graph, error) {
 	nsName, err := scriptNamespace(filename)
 	if err != nil {
 		return nil, err
 	}
-	g, _, err := evalScriptLocked(filename, src, baseDir, canonical, nsName, sess, nested, true)
+	g, _, err := evalScriptLocked(filename, src, baseDir, canonical, nsName, sess, nested, true, embedded)
 	return g, err
 }
 
@@ -143,9 +157,15 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 // with loadMu held. nested selects the nested load-context form so recursive
 // loads do not re-lock graphMu; top-level entries pass false. temporary=true
 // removes nsName after a successful load (top-level scripts); required modules
-// pass false so they persist for the module cache. Failed loads always remove
-// the namespace, so a partial module is never published.
-func evalScriptLocked(filename, src, baseDir, canonical, nsName string, sess *loadSession, nested, temporary bool) (g *graph.Graph, ns *vm.Namespace, err error) {
+// pass false so they persist for the module cache. embedded marks builtin
+// module source so filesystem-relative requires are rejected. Failed loads
+// always remove the namespace, so a partial module is never published.
+//
+// The namespace preparation (core refer, excluded-name unmapping, `py` alias,
+// *out* redirection, *file* binding) is deliberately shared by path modules
+// and builtin modules: promoting a user module to a builtin must not change the
+// environment it compiles against.
+func evalScriptLocked(filename, src, baseDir, canonical, nsName string, sess *loadSession, nested, temporary, embedded bool) (g *graph.Graph, ns *vm.Namespace, err error) {
 	if err := core.InitErr(); err != nil {
 		return nil, nil, err
 	}
@@ -224,6 +244,11 @@ func evalScriptLocked(filename, src, baseDir, canonical, nsName string, sess *lo
 	modules := func(baseDir, relPath string) (*vm.Namespace, error) {
 		return requireModuleLocked(baseDir, relPath, sess)
 	}
+	// The builtin loader lazily compiles an allowlisted builtin module on first
+	// require and caches its namespace for the process lifetime.
+	builtins := func(nsName string) (*vm.Namespace, error) {
+		return requireBuiltinLocked(nsName)
+	}
 
 	evaluate := func() error {
 		// Let-go's CompileMultiple treats end-of-input mid-form as a clean stop
@@ -253,9 +278,9 @@ func evalScriptLocked(filename, src, baseDir, canonical, nsName string, sess *lo
 
 	var runErr error
 	if nested {
-		runErr = core.WithNestedLoadContext(g, baseDir, evaluate)
+		runErr = core.WithNestedLoadContextEmbedded(g, baseDir, embedded, evaluate)
 	} else {
-		runErr = core.WithLoadContextRequirer(g, baseDir, loader, modules, evaluate)
+		runErr = core.WithLoadContextRequirer(g, baseDir, loader, modules, builtins, evaluate)
 	}
 	if runErr != nil {
 		return nil, nil, runErr
@@ -284,12 +309,56 @@ func requireModuleLocked(baseDir, relPath string, sess *loadSession) (*vm.Namesp
 	if err != nil {
 		return nil, withFile(canon, err)
 	}
-	_, ns, err := evalScriptLocked(canon, string(src), filepath.Dir(canon), canon, moduleNSName(canon), sess, true, false)
+	_, ns, err := evalScriptLocked(canon, string(src), filepath.Dir(canon), canon, moduleNSName(canon), sess, true, false, false)
 	if err != nil {
 		return nil, err
 	}
 	moduleCache[canon] = ns
 	return ns, nil
+}
+
+// requireBuiltinLocked lazily initializes one builtin module and returns its
+// namespace. It must be called with loadMu held and an active load context. The
+// embedded source is prepared and compiled with the same baseline environment
+// as a path module, but with the embedded marker set so a filesystem-relative
+// require is rejected. Success is cached; a failed initialization removes any
+// partial namespace and cache entry so a later independent require retries.
+func requireBuiltinLocked(nsName string) (*vm.Namespace, error) {
+	if ns, ok := builtinModuleCache[nsName]; ok {
+		return ns, nil
+	}
+	src, ok := modules.Lookup(nsName)
+	if !ok {
+		return nil, fmt.Errorf("require: %s is not a builtin module", nsName)
+	}
+	if idx, ok := findBuiltinInProgress(nsName); ok {
+		chain := append(append([]string(nil), builtinLoadStack[idx:]...), nsName)
+		return nil, fmt.Errorf("require cycle: builtin module %s (chain: %s)", nsName, strings.Join(chain, " -> "))
+	}
+	builtinLoadStack = append(builtinLoadStack, nsName)
+	defer func() { builtinLoadStack = builtinLoadStack[:len(builtinLoadStack)-1] }()
+
+	// A failed load must not leave a partially defined builtin behind, and a
+	// retry must start from a fresh namespace.
+	rt.RemoveNS(nsName)
+	_, ns, err := evalScriptLocked(src.File, src.Code, filepath.Dir(src.File), src.File, nsName, &loadSession{}, true, false, true)
+	if err != nil {
+		rt.RemoveNS(nsName)
+		return nil, err
+	}
+	builtinModuleCache[nsName] = ns
+	return ns, nil
+}
+
+// findBuiltinInProgress reports whether nsName is already being initialized and
+// returns its index in the in-progress stack.
+func findBuiltinInProgress(nsName string) (int, bool) {
+	for i, name := range builtinLoadStack {
+		if name == nsName {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 // importLocked resolves and evaluates one file-component reference. It must be
@@ -311,7 +380,7 @@ func importLocked(baseDir, relPath string, sess *loadSession) (*graph.Graph, err
 			"import: active namespace collision: %s is already active (imported from %s)",
 			nsName, sess.frames[idx].path)
 	}
-	return loadFileLocked(targetPath, targetPath, sess, true)
+	return loadFileLocked(targetPath, targetPath, sess, true, false)
 }
 
 // resolveImport turns (baseDir, relPath) into an absolute, cleaned path.

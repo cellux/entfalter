@@ -50,9 +50,10 @@ func (e *Error) Error() string {
 
 // Response is one JSONL response received from the Python server.
 //
-// Result is deliberately generic JSON: any operator (exec, qemu_vm, future
-// read/write/fact operators) can return a structured object over the same
-// wire protocol. Use ResponseStatus to inspect an integer "status" field and
+// Result is deliberately generic JSON: any operator (exec, the vm module's
+// Python operator, future read/write/fact operators) can return a structured
+// object over the same wire protocol. Use ResponseStatus to inspect an integer
+// "status" field and
 // DecodeValue to convert the object into native let-go values.
 type Response struct {
 	RequestID int            `json:"request_id"`

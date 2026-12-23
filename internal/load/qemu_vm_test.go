@@ -1,4 +1,4 @@
-package core
+package load
 
 import (
 	"encoding/json"
@@ -12,10 +12,29 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nooga/let-go/pkg/rt"
 	"github.com/nooga/let-go/pkg/vm"
 
 	"ent/internal/pygen"
 )
+
+// qemuModuleNS returns the lazily initialized ent.modules.qemu namespace,
+// loading the builtin module on first use through the ordinary controlled
+// require path.
+func qemuModuleNS(t *testing.T) *vm.Namespace {
+	t.Helper()
+	if ns := rt.LookupNS("ent.modules.qemu"); ns != nil {
+		return ns
+	}
+	if _, err := Source("builtin_loader.ent", `(require '[ent.modules.qemu])`); err != nil {
+		t.Fatalf("loading ent.modules.qemu: %v", err)
+	}
+	ns := rt.LookupNS("ent.modules.qemu")
+	if ns == nil {
+		t.Fatal("ent.modules.qemu is not registered after require")
+	}
+	return ns
+}
 
 // qemuHarness loads the pygen-transpiled qemu operators into a namespace that
 // has OPERATORS available (exactly as internal/python/stub.py does) and calls
@@ -108,9 +127,10 @@ func newQemuEnv(t *testing.T) *qemuEnv {
 	writeShim(t, binDir, "ssh", shimSSH)
 	writeShim(t, binDir, "qemu-system-x86_64", shimQemu)
 
-	opVar := Namespace().LookupLocal(vm.Symbol("qemu-vm-op"))
+	modNS := qemuModuleNS(t)
+	opVar := modNS.LookupLocal(vm.Symbol("vm-op"))
 	if opVar == nil {
-		t.Fatal("ent.core/qemu-vm-op is not defined")
+		t.Fatal("ent.modules.qemu/vm-op is not defined")
 	}
 	source, err := pygen.TranspileOp(opVar)
 	if err != nil {
@@ -125,11 +145,11 @@ func newQemuEnv(t *testing.T) *qemuEnv {
 		"_ensure_seed":      "ensure-seed",
 		"_build_seed_iso":   "build-seed-iso",
 		"_resolve_image":    "resolve-image",
-		"_qemu_vm_operator": "qemu-vm-op",
+		"_qemu_vm_operator": "vm-op",
 	} {
-		v := Namespace().LookupLocal(vm.Symbol(lispName))
+		v := modNS.LookupLocal(vm.Symbol(lispName))
 		if v == nil {
-			t.Fatalf("ent.core/%s is not defined", lispName)
+			t.Fatalf("ent.modules.qemu/%s is not defined", lispName)
 		}
 		name, err := pygen.OpName(v)
 		if err != nil {
@@ -381,7 +401,7 @@ func TestQemuVMImageDownloadAndCache(t *testing.T) {
 	}))
 	url := srv.URL + "/images/debian-13.qcow2?version=1"
 
-	cfg := map[string]any{"image": url, "base_dir": env.baseDir, "cache_dir": env.cacheDir}
+	cfg := map[string]any{"image": url, "base_file": filepath.Join(env.baseDir, "main.ent"), "cache_dir": env.cacheDir}
 	got := env.mustCallJSON("_resolve_image", cfg).(string)
 	data, err := os.ReadFile(got)
 	if err != nil {
@@ -417,7 +437,7 @@ func TestQemuVMImageDownloadFailureCleansTemp(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfg := map[string]any{"image": srv.URL + "/x.qcow2", "base_dir": env.baseDir, "cache_dir": env.cacheDir}
+	cfg := map[string]any{"image": srv.URL + "/x.qcow2", "base_file": filepath.Join(env.baseDir, "main.ent"), "cache_dir": env.cacheDir}
 	if _, _, err := env.call("_resolve_image", cfg); err == nil {
 		t.Fatal("expected a download error")
 	}
@@ -437,13 +457,13 @@ func TestQemuVMImageLocalPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := env.mustCallJSON("_resolve_image", map[string]any{
-		"image": "local.qcow2", "base_dir": env.baseDir,
+		"image": "local.qcow2", "base_file": filepath.Join(env.baseDir, "main.ent"),
 	}).(string)
 	if got != image {
 		t.Fatalf("resolved = %q, want %q", got, image)
 	}
 	if _, _, err := env.call("_resolve_image", map[string]any{
-		"image": "missing.qcow2", "base_dir": env.baseDir,
+		"image": "missing.qcow2", "base_file": filepath.Join(env.baseDir, "main.ent"),
 	}); err == nil {
 		t.Fatal("expected a missing-image error")
 	}
@@ -460,7 +480,7 @@ func qemuRunningConfig(env *qemuEnv, name string, extra map[string]any) map[stri
 		"boot_timeout": 20,
 		"cache_dir":    env.cacheDir,
 		"state_dir":    env.stateDir,
-		"base_dir":     env.baseDir,
+		"base_file":    filepath.Join(env.baseDir, "main.ent"),
 	}
 	for k, v := range extra {
 		cfg[k] = v

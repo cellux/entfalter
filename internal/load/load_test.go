@@ -371,7 +371,7 @@ func TestInternalPrimitivesAreNotAccessible(t *testing.T) {
 		"add-node*", "node-op*", "node-args*", "rpc*", "run-node",
 		"active-base-dir*", "compose-graph*", "compose-parallel*", "compose-test-suite*",
 		"coerce-component*", "coerce-node*", "run-branches*", "run-test-suite*", "with-cleanup*",
-		"ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
+		"ensure-python-op*", "run-targets*", "run-with-cleanup*",
 		"graph?*", "node?*", "file-node", "test-suite-op",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
 		"resolve-node*", "name-node*", "run-parallel*",
@@ -696,6 +696,27 @@ func TestConcurrentLoads(t *testing.T) {
 				if results[i].Nodes()[0].Name != "only" {
 					t.Fatalf("worker %d: node name = %q, want only", i, results[i].Nodes()[0].Name)
 				}
+			}
+		})
+	}
+}
+
+// TestQemuFixturesLoad compiles every repository-owned QEMU example and
+// integration fixture, proving they were migrated to the explicit
+// ent.modules.qemu require and qemu/vm form. Loading constructs nodes but never
+// runs them, so no VM is started.
+func TestQemuFixturesLoad(t *testing.T) {
+	for _, f := range []string{
+		"../../examples/qemu_exec.ent",
+		"../../tests/integration/qemu-exec.ent",
+		"../../tests/integration/qemu-idempotent.ent",
+		"../../tests/integration/qemu-parallel.ent",
+		"../../tests/integration/qemu-python-node.ent",
+		"../../tests/integration/main.ent",
+	} {
+		t.Run(f, func(t *testing.T) {
+			if _, err := File(f); err != nil {
+				t.Fatalf("load %s: %v", f, err)
 			}
 		})
 	}

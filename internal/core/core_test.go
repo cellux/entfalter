@@ -3,7 +3,6 @@ package core
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,7 +52,6 @@ type fakeContext struct {
 	loadedOps map[string]bool
 	subGraphs []*graph.Graph
 	runOn     []*graph.Node
-	targets   map[*graph.Node]Target
 	nodeState map[*graph.Node]*vm.PersistentMap
 
 	ensureErr  error
@@ -91,18 +89,6 @@ func (c *fakeContext) RunSubGraph(g *graph.Graph) error {
 		return c.subErrFor(g)
 	}
 	return c.runSubErr
-}
-
-func (c *fakeContext) RegisterTarget(node *graph.Node, target Target) {
-	if c.targets == nil {
-		c.targets = make(map[*graph.Node]Target)
-	}
-	c.targets[node] = target
-}
-
-func (c *fakeContext) LookupTarget(node *graph.Node) (Target, bool) {
-	target, ok := c.targets[node]
-	return target, ok
 }
 
 func (c *fakeContext) SetNodeData(node *graph.Node, data *vm.PersistentMap) error {
@@ -178,7 +164,7 @@ func TestExecVarIdentity(t *testing.T) {
 func TestPublicAndPrivateVars(t *testing.T) {
 	pub := Namespace().PublicVars()
 	want := []string{
-		"exec", "graph", "with-cleanup", "run", "qemu-vm", "defnode", "py-rpc",
+		"exec", "graph", "with-cleanup", "run", "defnode", "py-rpc",
 		"resolve-node", "named", "parallel", "check", "check-node", "test-suite",
 		"require",
 	}
@@ -195,7 +181,7 @@ func TestPublicAndPrivateVars(t *testing.T) {
 		"add-node*", "node-op*", "node-args*", "rpc*",
 		"active-base-dir*", "compose-graph*", "compose-parallel*", "compose-test-suite*",
 		"coerce-component*", "coerce-node*", "run-branches*", "run-test-suite*",
-		"with-cleanup*", "ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
+		"with-cleanup*", "ensure-python-op*", "run-targets*", "run-with-cleanup*",
 		"graph?*", "node?*", "run-node", "file-node", "test-suite-op",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
 		"resolve-node*", "name-node*", "run-parallel*", "require*",
@@ -821,31 +807,64 @@ func TestEnsurePythonOpPrim(t *testing.T) {
 	}
 }
 
-func TestRegisterTargetPrim(t *testing.T) {
-	ctx := &fakeContext{}
-	node := graph.New().Add(ExecVar(), vm.String("x"))
-	target := vm.Map{
-		vm.Keyword("host"):     vm.String("127.0.0.1"),
-		vm.Keyword("port"):     vm.MakeInt(2222),
-		vm.Keyword("user"):     vm.String("ent"),
-		vm.Keyword("key_path"): vm.String("/k"),
-	}
-	if _, err := primFn(t, "register-target*").Invoke([]vm.Value{wrapContext(ctx), graph.WrapNode(node), target}); err != nil {
-		t.Fatal(err)
-	}
-	got, ok := ctx.targets[node]
-	if !ok || got.Host != "127.0.0.1" || got.Port != 2222 || got.User != "ent" || got.IdentityFile != "/k" {
-		t.Fatalf("target = %+v (ok=%v)", got, ok)
-	}
+// sshTargetData builds a clean {:target {:type :ssh ...}} node-data snapshot.
+func sshTargetData(t *testing.T) *vm.PersistentMap {
+	t.Helper()
+	desc := vm.NewPersistentMap([]vm.Value{
+		vm.Keyword("type"), vm.Keyword("ssh"),
+		vm.Keyword("host"), vm.String("127.0.0.1"),
+		vm.Keyword("port"), vm.MakeInt(2222),
+		vm.Keyword("user"), vm.String("ent"),
+		vm.Keyword("key_path"), vm.String("/k"),
+	})
+	return vm.NewPersistentMap([]vm.Value{vm.Keyword("target"), desc})
+}
 
-	for name, bad := range map[string]vm.Map{
-		"missing host": {vm.Keyword("port"): vm.MakeInt(1), vm.Keyword("user"): vm.String("u"), vm.Keyword("key_path"): vm.String("k")},
-		"port zero":    {vm.Keyword("host"): vm.String("h"), vm.Keyword("port"): vm.MakeInt(0), vm.Keyword("user"): vm.String("u"), vm.Keyword("key_path"): vm.String("k")},
-		"empty user":   {vm.Keyword("host"): vm.String("h"), vm.Keyword("port"): vm.MakeInt(1), vm.Keyword("user"): vm.String(""), vm.Keyword("key_path"): vm.String("k")},
-		"empty key":    {vm.Keyword("host"): vm.String("h"), vm.Keyword("port"): vm.MakeInt(1), vm.Keyword("user"): vm.String("u"), vm.Keyword("key_path"): vm.String("")},
+func TestValidateTargetData(t *testing.T) {
+	if err := ValidateTargetData(sshTargetData(t)); err != nil {
+		t.Fatalf("valid target rejected: %v", err)
+	}
+	if err := ValidateTargetData(vm.EmptyPersistentMap); err != nil {
+		t.Fatalf("absent target rejected: %v", err)
+	}
+	for name, data := range map[string]*vm.PersistentMap{
+		"non-map target":   vm.NewPersistentMap([]vm.Value{vm.Keyword("target"), vm.String("x")}),
+		"missing type":     vm.NewPersistentMap([]vm.Value{vm.Keyword("target"), vm.NewPersistentMap([]vm.Value{vm.Keyword("host"), vm.String("h")})}),
+		"non-keyword type": vm.NewPersistentMap([]vm.Value{vm.Keyword("target"), vm.NewPersistentMap([]vm.Value{vm.Keyword("type"), vm.String("ssh")})}),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := primFn(t, "register-target*").Invoke([]vm.Value{wrapContext(ctx), graph.WrapNode(node), bad}); err == nil {
+			if err := ValidateTargetData(data); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestTargetFromNode(t *testing.T) {
+	ctx := &fakeContext{}
+	node := graph.New().Add(ExecVar(), vm.String("vm"))
+	if err := ctx.SetNodeData(node, sshTargetData(t)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := targetFromNode(ctx, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Host != "127.0.0.1" || got.Port != 2222 || got.User != "ent" || got.IdentityFile != "/k" {
+		t.Fatalf("target = %+v", got)
+	}
+
+	// Field-level validation happens when the descriptor is consumed.
+	for name, desc := range map[string]*vm.PersistentMap{
+		"missing host":     vm.NewPersistentMap([]vm.Value{vm.Keyword("type"), vm.Keyword("ssh"), vm.Keyword("port"), vm.MakeInt(1), vm.Keyword("user"), vm.String("u"), vm.Keyword("key_path"), vm.String("k")}),
+		"port zero":        vm.NewPersistentMap([]vm.Value{vm.Keyword("type"), vm.Keyword("ssh"), vm.Keyword("host"), vm.String("h"), vm.Keyword("port"), vm.MakeInt(0), vm.Keyword("user"), vm.String("u"), vm.Keyword("key_path"), vm.String("k")}),
+		"empty user":       vm.NewPersistentMap([]vm.Value{vm.Keyword("type"), vm.Keyword("ssh"), vm.Keyword("host"), vm.String("h"), vm.Keyword("port"), vm.MakeInt(1), vm.Keyword("user"), vm.String(""), vm.Keyword("key_path"), vm.String("k")}),
+		"unsupported type": vm.NewPersistentMap([]vm.Value{vm.Keyword("type"), vm.Keyword("docker")}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := graph.New().Add(ExecVar(), vm.String("bad"))
+			_ = ctx.SetNodeData(bad, vm.NewPersistentMap([]vm.Value{vm.Keyword("target"), desc}))
+			if _, err := targetFromNode(ctx, bad); err == nil {
 				t.Fatal("expected an error")
 			}
 		})
@@ -857,7 +876,9 @@ func TestRunTargetsPrim(t *testing.T) {
 	runNode := graph.New().Add(ExecVar(), vm.String("run"))
 	targetNode := graph.New().Add(ExecVar(), vm.String("vm"))
 	targetNode.Name = "vm"
-	ctx.RegisterTarget(targetNode, Target{Host: "127.0.0.1", Port: 2222, User: "ent", IdentityFile: "/k"})
+	if err := ctx.SetNodeData(targetNode, sshTargetData(t)); err != nil {
+		t.Fatal(err)
+	}
 	sub := graph.New()
 
 	v, err := primFn(t, "run-targets*").Invoke([]vm.Value{
@@ -881,7 +902,7 @@ func TestRunTargetsPrim(t *testing.T) {
 		t.Fatalf("targets = %#v", result.ValueAt(vm.Keyword("targets")))
 	}
 
-	// An unregistered target is rejected.
+	// A target node without :target data is rejected.
 	other := graph.New().Add(ExecVar(), vm.String("other"))
 	if _, err := primFn(t, "run-targets*").Invoke([]vm.Value{
 		wrapContext(ctx),
@@ -889,7 +910,43 @@ func TestRunTargetsPrim(t *testing.T) {
 		vm.NewArrayVector([]vm.Value{graph.WrapNode(other)}),
 		graph.WrapGraph(sub),
 	}); err == nil {
-		t.Fatal("unregistered target accepted")
+		t.Fatal("target without :target data accepted")
+	}
+
+	// Malformed :target data is rejected when consumed.
+	malformed := graph.New().Add(ExecVar(), vm.String("bad"))
+	_ = ctx.SetNodeData(malformed, vm.NewPersistentMap([]vm.Value{vm.Keyword("target"), vm.String("x")}))
+	if _, err := primFn(t, "run-targets*").Invoke([]vm.Value{
+		wrapContext(ctx),
+		graph.WrapNode(runNode),
+		vm.NewArrayVector([]vm.Value{graph.WrapNode(malformed)}),
+		graph.WrapGraph(sub),
+	}); err == nil {
+		t.Fatal("malformed target accepted")
+	}
+}
+
+// TestRunNodeRejectsMalformedTargetData proves core-owned recording validates
+// the reserved :target shape before handing data to the context, so a custom
+// ExecContext cannot persist a malformed descriptor.
+func TestRunNodeRejectsMalformedTargetData(t *testing.T) {
+	g := mustCompileLoad(t, "coretest.bad-target", `
+(defnode bad-target []
+  (run [ctx node]
+    (assoc node :target "not-a-map")))
+(bad-target)
+`)
+	node := g.Nodes()[0]
+	ctx := &fakeContext{}
+	err := RunNode(ctx, node)
+	if err == nil {
+		t.Fatal("RunNode accepted a malformed :target descriptor")
+	}
+	if !strings.Contains(err.Error(), ":target") {
+		t.Fatalf("err = %v, want it to mention :target", err)
+	}
+	if _, ok := ctx.LookupNodeData(node); ok {
+		t.Fatal("malformed :target data was stored")
 	}
 }
 
@@ -981,117 +1038,8 @@ func TestMarkingContextMarksEveryMethod(t *testing.T) {
 	}
 }
 
-// --- qemu-vm surface validation (invoked directly, without a full load) ---
-
-func qemuVMFn(t *testing.T) vm.Fn {
-	t.Helper()
-	v := Namespace().LookupLocal(vm.Symbol("qemu-vm"))
-	if v == nil {
-		t.Fatal("ent.core/qemu-vm is not defined")
-	}
-	fn, ok := v.Root().(vm.Fn)
-	if !ok {
-		t.Fatalf("qemu-vm root is %T", v.Root())
-	}
-	return fn
-}
-
-func invokeQemuVM(t *testing.T, baseDir string, cfg vm.Value) (*graph.Node, error) {
-	t.Helper()
-	fn := qemuVMFn(t)
-	var built *graph.Node
-	err := WithLoadContext(graph.New(), baseDir, nil, func() error {
-		v, err := fn.Invoke([]vm.Value{cfg})
-		if err != nil {
-			return unwrapLispErr(err)
-		}
-		node, ok := graph.UnwrapNode(v)
-		if !ok {
-			return fmt.Errorf("qemu-vm returned %T, want ent.node", v)
-		}
-		built = node
-		return nil
-	})
-	return built, err
-}
-
-// unwrapLispErr flattens a let-go error chain into a plain Go error so tests can
-// assert on the message.
-func unwrapLispErr(err error) error {
-	return errors.New(err.Error())
-}
-
 // pmap builds a persistent map value, the representation .ent map literals use.
 func pmap(kvs ...vm.Value) vm.Value { return vm.NewPersistentMap(kvs) }
-
-func TestQemuVMValidation(t *testing.T) {
-	t.Run("valid defaults", func(t *testing.T) {
-		node, err := invokeQemuVM(t, "/base", pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("http://example.com/x.qcow2")))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if node.Op.VarName() != "qemu-vm" {
-			t.Fatalf("op = %s", node.Op.VarName())
-		}
-		m, ok := asMapLike(node.Data.ValueAt(vm.Keyword("cfg")))
-		if !ok {
-			t.Fatalf("normalized config = %T", node.Data.ValueAt(vm.Keyword("cfg")))
-		}
-		want := map[string]any{
-			"name": "vm1", "state": "running", "image": "http://example.com/x.qcow2",
-			"memory": "1024M", "cpus": int64(2), "user": "ent",
-			"boot_timeout": int64(120), "cache_dir": nil, "state_dir": nil, "base_dir": "/base",
-		}
-		for k, w := range want {
-			got, _ := m.mapGet(k)
-			if intf := valueToGo(got); !reflect.DeepEqual(intf, w) {
-				t.Errorf("config[%q] = %#v, want %#v", k, intf, w)
-			}
-		}
-	})
-
-	t.Run("stopped does not require image", func(t *testing.T) {
-		if _, err := invokeQemuVM(t, "", pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("state"), vm.Keyword("stopped"))); err != nil {
-			t.Fatalf("stopped without image: %v", err)
-		}
-	})
-
-	for name, cfg := range map[string]vm.Value{
-		"non-map":          vm.String("x"),
-		"missing name":     pmap(vm.Keyword("image"), vm.String("i")),
-		"bad name":         pmap(vm.Keyword("name"), vm.String("bad name"), vm.Keyword("image"), vm.String("i")),
-		"missing image":    pmap(vm.Keyword("name"), vm.String("vm1")),
-		"unknown key":      pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("bogus"), vm.MakeInt(1)),
-		"bad state":        pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("state"), vm.Keyword("paused"), vm.Keyword("image"), vm.String("i")),
-		"bad cpus":         pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("cpus"), vm.MakeInt(0)),
-		"bad user":         pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("user"), vm.String("Bad")),
-		"bad boot timeout": pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("boot-timeout"), vm.MakeInt(-1)),
-		"bad cache dir":    pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("cache-dir"), vm.String("")),
-		"bad state dir":    pmap(vm.Keyword("name"), vm.String("vm1"), vm.Keyword("image"), vm.String("i"), vm.Keyword("state-dir"), vm.String("")),
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := invokeQemuVM(t, "", cfg); err == nil {
-				t.Fatal("expected a validation error")
-			}
-		})
-	}
-}
-
-// valueToGo renders common let-go scalars for DeepEqual assertions.
-func valueToGo(v vm.Value) any {
-	switch x := v.(type) {
-	case nil:
-		return nil
-	case vm.String:
-		return string(x)
-	case vm.Int:
-		return int64(x)
-	}
-	if v == nil || v == vm.NIL {
-		return nil
-	}
-	return fmt.Sprintf("%v", v)
-}
 
 // --- named and parallel ---
 
@@ -1473,53 +1421,5 @@ func TestResolveNodeReadsParallelNamedChild(t *testing.T) {
 	resolved := resolveNodePrim(t, ctx, child)
 	if got := resolved.(vm.Lookup).ValueAt(vm.Keyword("result")); got != vm.String("ok") {
 		t.Fatalf("resolve-node child :result = %v, want ok", got)
-	}
-}
-
-func TestQemuVMDefmethodInstallsOperatorAndRegistersTarget(t *testing.T) {
-	node, err := invokeQemuVM(t, "/base", pmap(
-		vm.Keyword("name"), vm.String("vm1"),
-		vm.Keyword("image"), vm.String("image.qcow2"),
-	))
-	if err != nil {
-		t.Fatal(err)
-	}
-	qemuOp := Namespace().LookupLocal(vm.Symbol("qemu-vm-op"))
-	wantOp, err := pygen.OpName(qemuOp)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, state := range []string{"running", "stopped", "absent"} {
-		t.Run(state, func(t *testing.T) {
-			ret := pmap(
-				vm.Keyword("state"), vm.String(state),
-				vm.Keyword("host"), vm.String("127.0.0.1"),
-				vm.Keyword("port"), vm.MakeInt(2222),
-				vm.Keyword("user"), vm.String("ent"),
-				vm.Keyword("key_path"), vm.String("/k"),
-			)
-			ctx := &fakeContext{ret: ret}
-			if err := RunNode(ctx, node); err != nil {
-				t.Fatalf("RunNode: %v", err)
-			}
-			resolved := resolveNodePrim(t, ctx, node)
-			if got := resolved.(vm.Lookup).ValueAt(vm.Keyword("result")); got != ret {
-				t.Fatalf("resolve-node* :result = %v, want the RPC result", got)
-			}
-			if len(ctx.ensured) != 1 || ctx.ensured[0] != wantOp {
-				t.Fatalf("EnsurePythonOp calls = %v, want [%s]", ctx.ensured, wantOp)
-			}
-			if len(ctx.calls) != 1 || ctx.calls[0].op != wantOp {
-				t.Fatalf("RPC calls = %+v, want one %s call", ctx.calls, wantOp)
-			}
-			target, registered := ctx.targets[node]
-			if wantRegistered := state == "running"; registered != wantRegistered {
-				t.Fatalf("target registered = %v, want %v", registered, wantRegistered)
-			}
-			if registered && (target.Host != "127.0.0.1" || target.Port != 2222 || target.IdentityFile != "/k") {
-				t.Fatalf("registered target = %+v", target)
-			}
-		})
 	}
 }

@@ -1,78 +1,91 @@
-;; Self-contained `qemu-vm` node type, compiled into `ent.core` right after
-;; exec.lg. Everything specific to QEMU lives in this file: the private pygen
-;; operators are transpiled on demand by py-rpc and installed over the JSONL
-;; `eval` channel.
+;; The builtin QEMU module `ent.modules.qemu`. Everything specific to QEMU
+;; lives in this file: the private pygen operators are transpiled on demand by
+;; py-rpc and installed over the JSONL `eval` channel. The source is compiled
+;; lazily on the first `(require '[ent.modules.qemu ...])`, into a namespace
+;; prepared exactly like a user path module (public ent.core vars referred
+;; unqualified, the automatic `py` alias, clojure.core).
 ;;
-;; The node is a general, persistent, idempotent VM manager: a config map is
-;; normalised and validated in `prepare`, the Python operator performs the work
-;; over the JSONL channel, and a `"running"` result registers an SSH target so
-;; `(run vm ...)` can execute an unmodified .ent file against it.
+;; The public surface is the single `vm` node. It is a general, persistent,
+;; idempotent VM manager: a config map is normalised and validated in
+;; `prepare`, the Python operator performs the work over the JSONL channel, and
+;; a `"running"` result carries a typed `:target` descriptor so `(run vm ...)`
+;; can execute an unmodified .ent file against it. Targetability is declarative
+;; node data; there is no separate target registry.
 
 ;; ---------------------------------------------------------------------------
 ;; Config normalisation (host side; no Python involved).
 
-(def ^:private qemu-vm-keys
+(defn- vm-type-name [x]
+  (if (nil? x) "nil" (str (type x))))
+
+(def ^:private vm-keys
   #{:name :state :image :memory :cpus :user :boot-timeout :cache-dir :state-dir})
 
-(def ^:private qemu-vm-states
+(def ^:private vm-states
   #{:running :stopped :absent})
 
-(defn- qemu-vm-fail [msg]
-  (throw (ex-info (str "qemu-vm: " msg) {})))
+(defn- vm-fail [msg]
+  (throw (ex-info (str "vm: " msg) {})))
 
-(defn- qemu-vm-ensure [ok msg]
+(defn- vm-ensure [ok msg]
   (when-not ok
-    (qemu-vm-fail msg)))
+    (vm-fail msg)))
 
-(defn- qemu-vm-check-name [name]
+(defn- vm-check-name [name]
   (when-not (and (string? name) (re-matches #"^[A-Za-z0-9][A-Za-z0-9_-]*$" name))
-    (qemu-vm-fail (str ":name is " (ent-type-name name)
-                       ", want a string matching ^[A-Za-z0-9][A-Za-z0-9_-]*$")))
+    (vm-fail (str ":name is " (vm-type-name name)
+                  ", want a string matching ^[A-Za-z0-9][A-Za-z0-9_-]*$")))
   name)
 
-(defn- qemu-vm-check-user [user]
+(defn- vm-check-user [user]
   (when-not (and (string? user) (re-matches #"^[a-z_][a-z0-9_-]*$" user))
-    (qemu-vm-fail (str ":user is " (ent-type-name user)
-                       ", want a string matching ^[a-z_][a-z0-9_-]*$")))
+    (vm-fail (str ":user is " (vm-type-name user)
+                  ", want a string matching ^[a-z_][a-z0-9_-]*$")))
   user)
 
-(defn- qemu-vm-check-positive-int [key v]
+(defn- vm-check-positive-int [key v]
   (when-not (and (integer? v) (pos? v))
-    (qemu-vm-fail (str key " is " (ent-type-name v) ", want a positive integer")))
+    (vm-fail (str key " is " (vm-type-name v) ", want a positive integer")))
   v)
 
-(defn- qemu-vm-check-non-empty-string [key v]
+(defn- vm-check-non-empty-string [key v]
   (when-not (and (string? v) (not= "" v))
-    (qemu-vm-fail (str key " is " (ent-type-name v) ", want a non-empty string")))
+    (vm-fail (str key " is " (vm-type-name v) ", want a non-empty string")))
   v)
 
-(defn- normalize-qemu-vm-cfg [cfg]
+(defn- normalize-vm-cfg [cfg]
   (when-not (and (map? cfg) (not (record? cfg)))
-    (qemu-vm-fail (str "config is " (ent-type-name cfg) ", want a map")))
+    (vm-fail (str "config is " (vm-type-name cfg) ", want a map")))
   (doseq [k (keys cfg)]
-    (when-not (contains? qemu-vm-keys k)
-      (qemu-vm-fail (str "unknown key " (pr-str k)))))
+    (when-not (contains? vm-keys k)
+      (vm-fail (str "unknown key " (pr-str k)))))
   (let [state (get cfg :state :running)]
-    (qemu-vm-ensure (contains? qemu-vm-states state)
-                    (str ":state is " (ent-type-name state)
-                         ", want one of :running, :stopped, :absent"))
-    (let [name (qemu-vm-check-name (get cfg :name nil))
+    (vm-ensure (contains? vm-states state)
+               (str ":state is " (vm-type-name state)
+                    ", want one of :running, :stopped, :absent"))
+    (let [name (vm-check-name (get cfg :name nil))
           image (if (contains? cfg :image)
-                  (qemu-vm-check-non-empty-string ":image" (get cfg :image nil))
+                  (vm-check-non-empty-string ":image" (get cfg :image nil))
                   nil)]
-      (qemu-vm-ensure (or (not= state :running) (some? image))
-                      ":image is required when :state is :running")
-      (let [memory (qemu-vm-check-non-empty-string ":memory" (get cfg :memory "1024M"))
-            cpus (qemu-vm-check-positive-int ":cpus" (get cfg :cpus 2))
-            user (qemu-vm-check-user (get cfg :user "ent"))
-            boot-timeout (qemu-vm-check-positive-int ":boot-timeout" (get cfg :boot-timeout 120))
+      (vm-ensure (or (not= state :running) (some? image))
+                 ":image is required when :state is :running")
+      (let [memory (vm-check-non-empty-string ":memory" (get cfg :memory "1024M"))
+            cpus (vm-check-positive-int ":cpus" (get cfg :cpus 2))
+            user (vm-check-user (get cfg :user "ent"))
+            boot-timeout (vm-check-positive-int ":boot-timeout" (get cfg :boot-timeout 120))
             cache-dir (if (contains? cfg :cache-dir)
-                        (qemu-vm-check-non-empty-string ":cache-dir" (get cfg :cache-dir))
+                        (vm-check-non-empty-string ":cache-dir" (get cfg :cache-dir))
                         nil)
             state-dir (if (contains? cfg :state-dir)
-                        (qemu-vm-check-non-empty-string ":state-dir" (get cfg :state-dir))
+                        (vm-check-non-empty-string ":state-dir" (get cfg :state-dir))
                         nil)
-            base-dir (active-base-dir*)]
+            ;; The calling .ent file's path travels in cfg so the Python path
+            ;; resolver derives the declaring directory from it. The embedded
+            ;; module's own *file* value is never used as a base: prepare runs in
+            ;; the caller's file scope.
+            base-file (when (string? *file*)
+                        (when-not (= "" *file*)
+                          *file*))]
         {"name" name
          "state" (subs (str state) 1)
          "image" image
@@ -82,7 +95,7 @@
          "boot_timeout" boot-timeout
          "cache_dir" cache-dir
          "state_dir" state-dir
-         "base_dir" base-dir}))))
+         "base_file" base-file}))))
 
 ;; ---------------------------------------------------------------------------
 ;; Python operators (transpiled on demand).
@@ -118,22 +131,27 @@
 ;; ---------------------------------------------------------------------------
 ;; Path resolution
 
-(py/define ^:private (resolve-dir value base-dir env-value xdg-value *suffixes)
+(py/define ^:private (resolve-dir value base-file env-value xdg-value *suffixes)
   {:imports [os]}
+  ;; base-file is the calling .ent file's path (from *file*); the declaring
+  ;; directory is derived here. An absent or bare basename falls back to the
+  ;; current working directory.
+  (assign! base (if-else base-file
+                        (or (os.path.dirname base-file) (os.getcwd))
+                        (os.getcwd)))
   (if value
     [(if (os.path.isabs value)
        (return (os.path.abspath value)))
-     (assign! base (or base-dir (os.getcwd)))
      (return (os.path.abspath (os.path.join base value)))])
   (if env-value
     (return (os.path.abspath env-value)))
-  (assign! base (or xdg-value (os.path.expanduser "~")))
-  (return (os.path.join base *suffixes)))
+  (assign! fallback (or xdg-value (os.path.expanduser "~")))
+  (return (os.path.join fallback *suffixes)))
 
 (py/define ^:private (cache-dir cfg)
   {:imports [os]}
   (return (::resolve-dir ((. cfg get) "cache_dir")
-                         ((. cfg get) "base_dir")
+                         ((. cfg get) "base_file")
                          (os.environ.get "ENT_CACHE_DIR")
                          (or (os.environ.get "XDG_CACHE_HOME")
                              (os.path.expanduser "~/.cache"))
@@ -143,7 +161,7 @@
 (py/define ^:private (state-root cfg)
   {:imports [os]}
   (return (::resolve-dir ((. cfg get) "state_dir")
-                         ((. cfg get) "base_dir")
+                         ((. cfg get) "base_file")
                          (os.environ.get "ENT_STATE_DIR")
                          (or (os.environ.get "XDG_DATA_HOME")
                              (os.path.expanduser "~/.local/share"))
@@ -198,7 +216,9 @@
     (return (::download-image cfg image parsed)))
   (assign! path image)
   (if (not (os.path.isabs path))
-    [(assign! base (or ((. cfg get) "base_dir") (os.getcwd)))
+    [(assign! base (if-else ((. cfg get) "base_file")
+                            (or (os.path.dirname ((. cfg get) "base_file")) (os.getcwd))
+                            (os.getcwd)))
      (assign! path (os.path.join base path))])
   (assign! path (os.path.abspath path))
   (if (not (os.path.isfile path))
@@ -746,7 +766,7 @@
      (return {"name" name "state" "absent" "changed" true})])
   (return {"name" name "state" "absent" "changed" false}))
 
-(py/define ^:private (qemu-vm-op cfg)
+(py/define ^:private (vm-op cfg)
   {:imports [os]}
   (if (not (isinstance cfg dict))
     (raise (RuntimeError (% "qemu_vm: config is %r, want an object" (py-tuple cfg)))))
@@ -765,13 +785,23 @@
   (raise (RuntimeError (% "qemu_vm: unknown :state %r" (py-tuple state)))))
 
 ;; ---------------------------------------------------------------------------
-;; The public qemu-vm node.
+;; The public vm node. A running VM returns itself with a typed :ssh target
+;; descriptor as ordinary node data; a non-running result dissocs any stale
+;; descriptor so (run vm ...) can never reuse a stopped VM's target.
 
-(defnode qemu-vm [cfg]
+(defnode vm [cfg]
   (prepare [node]
-    (assoc node :cfg (normalize-qemu-vm-cfg cfg)))
+    (assoc node :cfg (normalize-vm-cfg cfg)))
   (run [ctx node]
-    (let [res (py-rpc ctx node #'qemu-vm-op (get node :cfg cfg))]
-      (when (= "running" (get res :state))
-        (register-target* ctx node res))
-      (assoc node :result res))))
+    (let [res (py-rpc ctx node #'vm-op (get node :cfg cfg))]
+      (if (= "running" (get res :state))
+        (assoc node
+               :result res
+               :target {:type :ssh
+                        :host (get res :host)
+                        :port (get res :port)
+                        :user (get res :user)
+                        :key_path (get res :key_path)})
+        (-> node
+            (assoc :result res)
+            (dissoc :target))))))

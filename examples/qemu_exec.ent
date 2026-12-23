@@ -8,14 +8,17 @@
 ;; (relative to this file, which is examples/, hence ../.cache). The first run
 ;; downloads the cloud image once; later runs reuse it.
 ;;
-;; The VM is managed by the general, persistent, idempotent qemu-vm node, so a
-;; second (qemu-vm cfg) call on a still-running VM is a no-op.
+;; The VM is managed by the builtin ent.modules.qemu module. Its public `vm`
+;; constructor is a general, persistent, idempotent VM manager, so a second
+;; (qemu/vm cfg) call on a still-running VM is a no-op.
+
+(require '[ent.modules.qemu :as qemu])
 
 (let [cfg {:name "test-exec"
            :image "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
            :cache-dir "../.cache/images"
            :state-dir "../.cache/vms"}]
   (with-cleanup
-    (let [vm (qemu-vm cfg)]
+    (let [vm (qemu/vm cfg)]
       (run vm "exec.ent"))
-    (qemu-vm (assoc cfg :state :absent))))
+    (qemu/vm (assoc cfg :state :absent))))
