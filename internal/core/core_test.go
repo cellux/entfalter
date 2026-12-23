@@ -180,6 +180,7 @@ func TestPublicAndPrivateVars(t *testing.T) {
 	want := []string{
 		"exec", "graph", "with-cleanup", "run", "qemu-vm", "defnode", "py-rpc",
 		"resolve-node", "named", "parallel", "check", "check-node", "test-suite",
+		"require",
 	}
 	if len(pub) != len(want) {
 		t.Fatalf("ent.core has %d public vars (%v), want %v", len(pub), keys(pub), want)
@@ -197,7 +198,7 @@ func TestPublicAndPrivateVars(t *testing.T) {
 		"with-cleanup*", "ensure-python-op*", "register-target*", "run-targets*", "run-with-cleanup*",
 		"graph?*", "node?*", "run-node", "file-node", "test-suite-op",
 		"make-node*", "commit-node*", "attach-node-run*", "lookup-node-run*", "has-python-op?*",
-		"resolve-node*", "name-node*", "run-parallel*",
+		"resolve-node*", "name-node*", "run-parallel*", "require*",
 	}
 	for _, name := range priv {
 		v := Namespace().LookupLocal(vm.Symbol(name))

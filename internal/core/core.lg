@@ -23,6 +23,16 @@
 ;; MultiFn.name.
 (defmulti run-node {:private true} (fn [ctx node] (node-op* node)))
 
+;; require is Entfalter's controlled, Clojure-shaped namespace loader. It
+;; deliberately shadows clojure.core/require: the private Go primitive
+;; require* enforces the explicit builtin allowlist (ent.core, ent.pygen),
+;; resolves path .ent libspecs through the active file load, and applies
+;; :as/:refer/:rename/:exclude with Clojure visibility rules. It is only
+;; available while loading a .ent file. Specs are quoted data, exactly as in
+;; Clojure: (require '[ent.pygen :as py]).
+(defn require [& specs]
+  (apply (var ent.core/require*) specs))
+
 ;; ---------------------------------------------------------------------------
 ;; defnode: a deftype-style macro that creates a node constructor plus a
 ;; var-attached run handler. `run-node`'s :default method dispatches to the

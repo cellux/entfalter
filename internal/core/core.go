@@ -57,6 +57,11 @@ func initCore() error {
 		return err
 	}
 
+	// core.lg defines a controlled, public `require` that intentionally shadows
+	// clojure.core/require. Exclude the name so let-go's warn-on-core-shadow
+	// check stays silent for this deliberate replacement.
+	ns.Exclude("require")
+
 	// Pre-alias `py` -> ent.pygen so core.lg and every .ent script can write
 	// (py/define ...) without a filesystem require.
 	if pygenNS := pygen.Namespace(); pygenNS != nil {
@@ -107,6 +112,7 @@ func registerPrimitives(ns *vm.Namespace) error {
 		"resolve-node*":       resolveNode,
 		"name-node*":          nameNode,
 		"run-parallel*":       runParallelPrim,
+		"require*":            requirePrim,
 	}
 	for name, fn := range prims {
 		prim, err := vm.NativeFnType.Wrap(fn)
@@ -139,14 +145,20 @@ func ExecVar() *vm.Var {
 // package DAG acyclic.
 type FileLoader func(baseDir, relPath string) (*graph.Graph, error)
 
+// ModuleLoader loads a path .ent module relative to baseDir and returns its
+// public namespace. internal/load supplies the implementation; the controlled
+// `require` primitive invokes it. It is nil outside a .ent file load.
+type ModuleLoader func(baseDir, relPath string) (*vm.Namespace, error)
+
 // loadState is the active load pushed onto activeLoad for the duration of a
 // WithLoadContext call. It carries the graph appended to by add-node*, the base
-// directory used to resolve relative path components, and the loader that
-// recursive file references use.
+// directory used to resolve relative path components, the loader that
+// recursive file references use, and the loader that path `require`s use.
 type loadState struct {
 	graph   *graph.Graph
 	baseDir string
 	loader  FileLoader
+	modules ModuleLoader
 }
 
 // activeLoad is the current load. It is non-nil only for the duration of a
@@ -163,6 +175,13 @@ var (
 // loader. Top-level calls are serialized by graphMu; the active load is always
 // cleared.
 func WithLoadContext(g *graph.Graph, baseDir string, loader FileLoader, fn func() error) error {
+	return WithLoadContextRequirer(g, baseDir, loader, nil, fn)
+}
+
+// WithLoadContextRequirer is WithLoadContext plus the path-module loader used
+// by the controlled `require` primitive. internal/load supplies modules; all
+// other callers pass nil through WithLoadContext.
+func WithLoadContextRequirer(g *graph.Graph, baseDir string, loader FileLoader, modules ModuleLoader, fn func() error) error {
 	if g == nil {
 		return fmt.Errorf("core: active graph is nil")
 	}
@@ -172,7 +191,7 @@ func WithLoadContext(g *graph.Graph, baseDir string, loader FileLoader, fn func(
 	graphMu.Lock()
 	defer graphMu.Unlock()
 	defer bindCallbacks(vm.RootExecContext)()
-	prev := activeLoad.Swap(&loadState{graph: g, baseDir: baseDir, loader: loader})
+	prev := activeLoad.Swap(&loadState{graph: g, baseDir: baseDir, loader: loader, modules: modules})
 	defer activeLoad.Store(prev)
 	return fn()
 }
@@ -200,7 +219,7 @@ func WithNestedLoadContext(g *graph.Graph, baseDir string, fn func() error) erro
 	if prev == nil {
 		return fmt.Errorf("core: no load is active")
 	}
-	activeLoad.Store(&loadState{graph: g, baseDir: baseDir, loader: prev.loader})
+	activeLoad.Store(&loadState{graph: g, baseDir: baseDir, loader: prev.loader, modules: prev.modules})
 	defer activeLoad.Store(prev)
 	return fn()
 }

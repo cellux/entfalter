@@ -2,6 +2,8 @@
 package load
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -26,6 +28,13 @@ import (
 // under the same lock (load.Source holds it for the whole top-level load) and
 // must never re-acquire it.
 var loadMu sync.Mutex
+
+// moduleCache maps a canonical .ent path to its loaded module namespace. It is
+// process-global and protected by loadMu, which is held for the whole
+// top-level load and therefore for every nested require. A module's namespace
+// (and its vars) persists for the process lifetime, matching Clojure's loaded
+// libraries; the top-level script namespace remains temporary.
+var moduleCache = map[string]*vm.Namespace{}
 
 // scriptNSPrefix namespaces every loaded .ent file as ent.scripts.<NAME>,
 // keeping user scripts cleanly separated from ent.core and future ent.* system
@@ -120,9 +129,25 @@ func loadFileLocked(absPath, displayPath string, sess *loadSession, nested bool)
 // sourceLocked evaluates src for filename and returns its graph. nested
 // selects the nested load-context form so recursive imports do not re-lock
 // graphMu; top-level entries pass false.
-func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, nested bool) (g *graph.Graph, err error) {
-	if err := core.InitErr(); err != nil {
+func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, nested bool) (*graph.Graph, error) {
+	nsName, err := scriptNamespace(filename)
+	if err != nil {
 		return nil, err
+	}
+	g, _, err := evalScriptLocked(filename, src, baseDir, canonical, nsName, sess, nested, true)
+	return g, err
+}
+
+// evalScriptLocked prepares a namespace, evaluates src in an isolated load
+// context, and returns both the graph and the namespace. It must be called
+// with loadMu held. nested selects the nested load-context form so recursive
+// loads do not re-lock graphMu; top-level entries pass false. temporary=true
+// removes nsName after a successful load (top-level scripts); required modules
+// pass false so they persist for the module cache. Failed loads always remove
+// the namespace, so a partial module is never published.
+func evalScriptLocked(filename, src, baseDir, canonical, nsName string, sess *loadSession, nested, temporary bool) (g *graph.Graph, ns *vm.Namespace, err error) {
+	if err := core.InitErr(); err != nil {
+		return nil, nil, err
 	}
 
 	// Outer defer runs after RecoverPanic (LIFO): any error—including a
@@ -130,6 +155,7 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 	defer func() {
 		if err != nil {
 			g = nil
+			ns = nil
 			err = withFile(filename, err)
 		}
 	}()
@@ -137,23 +163,23 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 	// bad .ent file can never crash ent with an unhandled panic.
 	defer vm.RecoverPanic(&err)
 
-	nsName, err := scriptNamespace(filename)
-	if err != nil {
-		return nil, err
-	}
-
 	g = graph.New()
 	g.SetName(filepath.Base(filename))
 
 	// A fresh script namespace per load. The built-in ent.core surface is
 	// referred in (its ^:private add-node* stays hidden) and the excluded core
 	// names are unmapped before evaluation.
-	ns := rt.NS(nsName)
-	defer rt.RemoveNS(nsName)
+	ns = rt.NS(nsName)
+	succeeded := false
+	defer func() {
+		if !succeeded || temporary {
+			rt.RemoveNS(nsName)
+		}
+	}()
 
 	coreNS := core.Namespace()
 	if coreNS == nil {
-		return nil, fmt.Errorf("%s: %s is not registered", filename, core.NamespaceName)
+		return nil, nil, fmt.Errorf("%s: %s is not registered", filename, core.NamespaceName)
 	}
 	ns.Refer(coreNS, "", true)
 	for _, name := range excludedCoreNames {
@@ -164,7 +190,7 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 	// without a filesystem require.
 	pygenNS := pygen.Namespace()
 	if pygenNS == nil {
-		return nil, fmt.Errorf("%s: %s is not registered", filename, pygen.NamespaceName)
+		return nil, nil, fmt.Errorf("%s: %s is not registered", filename, pygen.NamespaceName)
 	}
 	ns.Alias(vm.Symbol("py"), pygenNS)
 
@@ -191,6 +217,12 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 	// file's base directory and evaluates the target under the same lock.
 	loader := func(baseDir, relPath string) (*graph.Graph, error) {
 		return importLocked(baseDir, relPath, sess)
+	}
+	// The module loader backs the controlled `require` form: a path libspec is
+	// resolved against the referencing file's directory and its public vars are
+	// made available without appending its standalone nodes to this graph.
+	modules := func(baseDir, relPath string) (*vm.Namespace, error) {
+		return requireModuleLocked(baseDir, relPath, sess)
 	}
 
 	evaluate := func() error {
@@ -223,12 +255,41 @@ func sourceLocked(filename, src, baseDir, canonical string, sess *loadSession, n
 	if nested {
 		runErr = core.WithNestedLoadContext(g, baseDir, evaluate)
 	} else {
-		runErr = core.WithLoadContext(g, baseDir, loader, evaluate)
+		runErr = core.WithLoadContextRequirer(g, baseDir, loader, modules, evaluate)
 	}
 	if runErr != nil {
-		return nil, runErr
+		return nil, nil, runErr
 	}
-	return g, nil
+	succeeded = true
+	return g, ns, nil
+}
+
+// requireModuleLocked loads a path .ent module for the controlled `require`
+// primitive and returns its namespace. It must be called with loadMu held.
+// Successful modules are cached process-globally by canonical path; the module
+// namespace persists, but its standalone graph nodes are discarded. A cycle in
+// the active load stack is reported with the path chain.
+func requireModuleLocked(baseDir, relPath string, sess *loadSession) (*vm.Namespace, error) {
+	canon, err := resolveModulePath(baseDir, relPath)
+	if err != nil {
+		return nil, err
+	}
+	if ns, ok := moduleCache[canon]; ok {
+		return ns, nil
+	}
+	if _, ok := sess.findPath(canon); ok {
+		return nil, fmt.Errorf("require cycle: %s", sess.pathChain(canon))
+	}
+	src, err := os.ReadFile(canon)
+	if err != nil {
+		return nil, withFile(canon, err)
+	}
+	_, ns, err := evalScriptLocked(canon, string(src), filepath.Dir(canon), canon, moduleNSName(canon), sess, true, false)
+	if err != nil {
+		return nil, err
+	}
+	moduleCache[canon] = ns
+	return ns, nil
 }
 
 // importLocked resolves and evaluates one file-component reference. It must be
@@ -268,6 +329,40 @@ func resolveImport(baseDir, relPath string) (string, error) {
 		return abs, nil
 	}
 	return p, nil
+}
+
+// resolveModulePath turns a required .ent path into its canonical absolute
+// form: relative paths resolve against baseDir, the result is made absolute
+// and cleaned, and symlinks are resolved so a file and its symlink aliases
+// share one cache entry. The required path must be non-empty and end in .ent.
+func resolveModulePath(baseDir, relPath string) (string, error) {
+	if strings.TrimSpace(relPath) == "" {
+		return "", fmt.Errorf("require: module path is empty")
+	}
+	if !strings.HasSuffix(relPath, ".ent") {
+		return "", fmt.Errorf("require: module path %q must end in .ent", relPath)
+	}
+	p := relPath
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(baseDir, p)
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("require: resolving %q: %w", relPath, err)
+	}
+	canon, err := filepath.EvalSymlinks(filepath.Clean(abs))
+	if err != nil {
+		return "", withFile(filepath.Clean(abs), err)
+	}
+	return canon, nil
+}
+
+// moduleNSName derives the deterministic namespace name for a required module
+// from its canonical path. Hashing keeps same-basename files in different
+// directories distinct while remaining stable across loads.
+func moduleNSName(canonical string) string {
+	sum := sha256.Sum256([]byte(canonical))
+	return scriptNSPrefix + "path_" + hex.EncodeToString(sum[:])
 }
 
 // validateSyntax parses src with let-go's code reader wrapped in a synthetic
@@ -346,8 +441,10 @@ var excludedCoreNames = []string{
 	"slurp", "spit", "load-file", "load", "read-line",
 	// Dynamic evaluation and reading.
 	"eval", "load-string", "read", "read-string",
-	// Namespace loading, switching, introspection, and mutation.
-	"ns", "in-ns", "require", "use", "refer",
+	// Namespace loading, switching, introspection, and mutation. `require` is
+	// NOT here: it is replaced by ent.core/require, a controlled loader with an
+	// explicit builtin allowlist and the .ent path-module semantics.
+	"ns", "in-ns", "use", "refer",
 	"find-ns", "all-ns", "the-ns", "resolve", "ns-resolve",
 	"intern", "create-ns", "remove-ns", "alias", "alter-var-root",
 	"with-redefs", "with-redefs-fn",
